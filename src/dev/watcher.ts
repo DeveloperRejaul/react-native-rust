@@ -47,7 +47,9 @@ export function watchRustProject(options: RustWatcherOptions): FSWatcher {
   const { target, onChange, debounceMs = 200, log = console.log } = options;
 
   const watcher = chokidar.watch(
-    [path.join(target.rustRoot, '**', '*.rs'), path.join(target.rustRoot, 'Cargo.toml'), path.join(target.rustRoot, 'Cargo.lock'), target.specPath],
+    // One pattern, not separate paths: chokidar reports `ready` too early when a listed path does
+    // not exist, and a new crate has no Cargo.lock. Saves made before it is really ready are lost.
+    [path.join(target.rustRoot, '{**/*.rs,Cargo.toml,Cargo.lock}'), target.specPath],
     {
       ignored: [
         path.join(target.rustRoot, 'target', '**'),

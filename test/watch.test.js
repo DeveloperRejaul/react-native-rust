@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { classifyChange } = require('../dist/dev/watcher.js');
+const chokidar = require('chokidar');
+const { classifyChange, watchRustProject } = require('../dist/dev/watcher.js');
 const { SingleFlightQueue } = require('../dist/dev/buildQueue.js');
 
 const target = { rustRoot: path.join('/proj/rust'), specPath: path.join('/proj/src/NativeDemo.ts') };
@@ -68,4 +71,27 @@ test('SingleFlightQueue keeps accepting requests after a task throws', async () 
   queue.request();
   await new Promise((resolve) => { setTimeout(resolve, 20); });
   assert.equal(calls, 2, 'a failed run must not stop the queue from accepting further requests');
+});
+
+test('the watcher is ready only after it watches every Rust file, also in a new crate without a Cargo.lock', async () => {
+  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'react-native-rust-watch-'));
+  const rustRoot = path.join(directory, 'rust');
+  fs.mkdirSync(path.join(rustRoot, 'src/api'), { recursive: true });
+  for (const file of ['Cargo.toml', 'index.ts', 'src/lib.rs', 'src/api/multiply.rs']) fs.writeFileSync(path.join(rustRoot, file), '');
+
+  // Use the same code path on every platform; macOS file events do not track files one by one.
+  const { watch } = chokidar;
+  chokidar.watch = (paths, options) => watch(paths, { ...options, useFsEvents: false, usePolling: true });
+  let watcher;
+  try {
+    watcher = watchRustProject({ target: { rustRoot, specPath: path.join(rustRoot, 'index.ts') }, onChange: () => {}, log: () => {} });
+    const watched = await new Promise((resolve) => { watcher.once('ready', () => resolve(watcher.getWatched())); });
+    assert.deepEqual(watched[path.join(rustRoot, 'src/api')], ['multiply.rs']);
+    assert.ok(watched[path.join(rustRoot, 'src')]?.includes('lib.rs'));
+    assert.ok(watched[rustRoot]?.includes('Cargo.toml'));
+  } finally {
+    chokidar.watch = watch;
+    await watcher?.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
