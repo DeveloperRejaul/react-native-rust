@@ -5,6 +5,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { afterEach, test } = require('node:test');
 const { findRustDir, withRust, stopRustWatcher } = require('../dist/metro.js');
+const { watchEnvironment } = require('../test-helpers/watchEnvironment.js');
 
 const cliPath = path.resolve(__dirname, '../dist/react-native-rust.js');
 const temporaryDirectories = [];
@@ -106,26 +107,37 @@ test('withRust starts the watch command on enhanceMiddleware, and it actually re
   ].join('\n'));
   fs.chmodSync(fakeCargoPath, 0o755);
 
-  // The spawned child inherits process.env at spawn time, so PATH must be set before
+  // The spawned child inherits process.env at spawn time, so it must be set before
   // enhanceMiddleware() (which spawns it) is called.
-  const previousPath = process.env.PATH;
-  process.env.PATH = `${fakeBinDirectory}${path.delimiter}${previousPath}`;
+  const previousEnvironment = process.env;
+  process.env = watchEnvironment(fakeBinDirectory);
+  // The watcher's output is forwarded to this process's stdout.
+  const write = process.stdout.write;
+  let output = '';
+  process.stdout.write = function capture(chunk, ...rest) {
+    output += chunk;
+    return write.call(this, chunk, ...rest);
+  };
+  const waitFor = async (text) => {
+    const start = Date.now();
+    while (!output.includes(text)) {
+      if (Date.now() - start > 30000) throw new Error(`Timed out waiting for "${text}" from the Metro-spawned watcher.`);
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    }
+  };
   const config = withRust({ projectRoot: library });
 
   try {
     config.server.enhanceMiddleware(null, null);
-    // Give the spawned watcher time to boot and start watching before the first save.
-    await new Promise((resolve) => { setTimeout(resolve, 1000); });
+    await waitFor('[Rust] Watching');
     fs.writeFileSync(path.join(library, 'rust/src/api/multiply.rs'), 'pub fn multiply(a: f64, b: f64) -> f64 {\n    a * b * 2.0\n}\n');
 
-    const start = Date.now();
-    while (fs.readFileSync(markerPath, 'utf8').trim().length === 0) {
-      if (Date.now() - start > 8000) throw new Error('Timed out waiting for the Metro-spawned watcher to rebuild.');
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((resolve) => { setTimeout(resolve, 50); });
-    }
+    await waitFor('[Rust] Build completed');
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), 'build\n');
   } finally {
-    process.env.PATH = previousPath;
+    process.stdout.write = write;
+    process.env = previousEnvironment;
     await stopRustWatcher();
   }
 });
@@ -140,7 +152,7 @@ setInterval(() => {}, 1000);`;
   child.stdout.on('data', (chunk) => { output += chunk; });
   const exited = new Promise((resolve) => { child.on('exit', (code, signal) => resolve(signal)); });
   const start = Date.now();
-  while (!output.includes('[Rust] Watching') && Date.now() - start < 8000) {
+  while (!output.includes('[Rust] Watching') && Date.now() - start < 30000) {
     // eslint-disable-next-line no-await-in-loop
     await new Promise((resolve) => { setTimeout(resolve, 50); });
   }

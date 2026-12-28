@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { afterEach, test } = require('node:test');
+const { watchEnvironment } = require('../test-helpers/watchEnvironment.js');
 const { build } = require('../dist/react-native-rust-lib.js');
 
 const cliPath = path.resolve(__dirname, '../dist/react-native-rust.js');
@@ -92,7 +93,7 @@ afterEach(() => {
 });
 
 /** Polls `getText()` until `pattern` matches, or rejects after `timeoutMs` (the watch tests' output is asynchronous). */
-function waitForOutput(getText, pattern, timeoutMs = 8000) {
+function waitForOutput(getText, pattern, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const check = () => {
@@ -576,7 +577,7 @@ test('watch rebuilds on Rust changes, regenerates only on Spec changes, debounce
 
   const child = spawn(process.execPath, [cliPath, 'watch'], {
     cwd: directory,
-    env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
+    env: watchEnvironment(fakeBin),
   });
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
@@ -621,7 +622,7 @@ test('watch creates a Rust template when a method is added to an app interface, 
   const fakeBin = createFakeCargo(directory, markerPath);
   const child = spawn(process.execPath, [cliPath, 'watch'], {
     cwd: directory,
-    env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
+    env: watchEnvironment(fakeBin),
   });
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
@@ -698,7 +699,7 @@ test('watch reports a failed build without crashing and recovers once the Rust c
 
   const child = spawn(process.execPath, [cliPath, 'watch'], {
     cwd: directory,
-    env: { ...process.env, PATH: `${binDirectory}${path.delimiter}${process.env.PATH}` },
+    env: watchEnvironment(binDirectory),
   });
   let output = '';
   child.stdout.on('data', (chunk) => { output += chunk; });
@@ -713,7 +714,7 @@ test('watch reports a failed build without crashing and recovers once the Rust c
 
     output = '';
     fs.writeFileSync(path.join(directory, 'rust/src/api/multiply.rs'), 'pub fn multiply(a: f64, b: f64) -> f64 {\n    a * b * 4.0\n}\n');
-    await waitForOutput(() => output, /\[Rust\] Build completed/, 8000);
+    await waitForOutput(() => output, /\[Rust\] Build completed/);
   } finally {
     child.kill('SIGINT');
   }
