@@ -1,12 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseSpec, renderProjectBindings, renderRustFfiModule, resolveOutsideReference, toPosixRelative } from './codegen';
+import { abiFingerprint, parseSpec, renderInterface, renderNativeSpec, renderProjectBindings, resolveOutsideReference, toPosixRelative } from './codegen';
 import { CommandResult, PackageManifest, PackageRootInfo, RunOptions } from './types';
 import { watchRustProject, ChangeKind, WatchTarget } from './dev/watcher';
 import { SingleFlightQueue } from './dev/buildQueue';
+import { buildHotLibrary, findHotApps, HotApp } from './dev/hotReload';
+import { findHotModule, writeHotModule } from './dev/hotModule';
 
 const rustDirectory = 'rust';
+/** The `exports` entry of a library's WebAssembly package. */
+const webExport = './rust/build/web/pkg/*';
+
+/**
+ * The import of the WebAssembly package by library name, or `undefined` (a relative path) if the
+ * library does not export it. A relative path only works from `src/`, not from the compiled
+ * `lib/module/` that is published.
+ */
+function webImport(manifest: PackageManifest, crateName: string): string | undefined {
+  return manifest.name && isExportMap(manifest.exports) && manifest.exports[webExport]
+    ? `${manifest.name}/rust/build/web/pkg/${crateName}.js`
+    : undefined;
+}
+
+/** Whether `exports` lists subpaths, so another one can be added. */
+function isExportMap(exports: unknown): exports is Record<string, unknown> {
+  return typeof exports === 'object' && exports !== null && '.' in exports;
+}
 const iosTargets = ['aarch64-apple-ios', 'aarch64-apple-ios-sim', 'x86_64-apple-ios'];
 const androidTargets: [string, string][] = [
   ['arm64-v8a', 'aarch64-linux-android'],
@@ -21,6 +41,7 @@ export function run(command: string, args: string[], options: RunOptions = {}): 
     cwd: options.cwd || process.cwd(),
     encoding: 'utf8',
     stdio: options.inherit ? 'inherit' : 'pipe',
+    env: options.env ? { ...process.env, ...options.env } : process.env,
   });
   if (result.error) return { ok: false, message: result.error.message };
   if (result.status !== 0) {
@@ -80,6 +101,15 @@ function resolveRustRoot(root: string, manifest: PackageManifest): string {
   return path.resolve(root, manifest.reactNativeRust?.rustDir || rustDirectory);
 }
 
+/**
+ * The library's `rust/index.ts`, or `null` for a library whose `src/Native<Name>.ts` is edited
+ * directly. Also `null` for an app's generated package, whose Spec `syncAppModule` writes.
+ */
+function libraryInterfacePath(root: string, rustRoot: string): string | null {
+  const interfacePath = path.join(rustRoot, 'index.ts');
+  return path.dirname(rustRoot) === root && fs.existsSync(interfacePath) ? interfacePath : null;
+}
+
 /** Reads the Rust crate's package name from its `Cargo.toml` `[package] name` field. */
 function readCrateName(rustRoot: string): string {
   const manifestPath = path.join(rustRoot, 'Cargo.toml');
@@ -87,6 +117,38 @@ function readCrateName(rustRoot: string): string {
   const crateMatch = cargoManifest.match(/^name\s*=\s*"([a-zA-Z0-9_-]+)"/m);
   if (!crateMatch) throw new Error('Could not read the Rust crate name from rust/Cargo.toml.');
   return crateMatch[1];
+}
+
+/** The hand-editable files of a new Rust crate, by path relative to the crate. `specPath` is only mentioned in its README. */
+export function rustCrateFiles(crateName: string, specPath: string): Record<string, string> {
+  return {
+    'Cargo.toml': `[package]\nname = "${crateName}"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\ncrate-type = ["staticlib", "cdylib"]\n\n[dependencies]\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[target.'cfg(target_arch = "wasm32")'.dependencies]\nwasm-bindgen = "0.2"\njs-sys = "0.3"\n\n[build-dependencies]\ncbindgen = "0.26"\n`,
+    'build.rs': `use std::path::PathBuf;\n\nfn main() {\n    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();\n    let output = PathBuf::from(&crate_dir).join("include/rust_api.h");\n    std::fs::create_dir_all(output.parent().unwrap()).unwrap();\n    cbindgen::generate(&crate_dir)\n        .expect("failed to generate the Rust C header")\n        .write_to_file(output);\n}\n`,
+    'cbindgen.toml': `language = "C++"\n`,
+    'README.md': `# Rust core\n\nRust handlers are generated from the TurboModule Spec interface in ${specPath}. Edit the generated functions under rust/src/api/ and regenerate native glue with npx react-native-rust generate.\n\nRun cargo test --manifest-path rust/Cargo.toml for Rust tests. Build iOS and Android artifacts with npx react-native-rust build ios and npx react-native-rust build android before native app builds. Build the react-native-web WebAssembly package with npx react-native-rust build web (requires wasm-pack and the wasm32-unknown-unknown Rust target).\n`,
+  };
+}
+
+/** Writes a file unless it already has these contents, so the watcher, Cargo, and native builds don't redo work for nothing. */
+export function writeIfChanged(filePath: string, contents: string): void {
+  if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === contents) return;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, contents);
+}
+
+/** Wraps the scaffolded `example/metro.config.js` in `withRust`. Returns false if the file is missing or customized. */
+function enableExampleMetro(root: string): boolean {
+  const metroPath = path.join(root, 'example', 'metro.config.js');
+  if (!fs.existsSync(metroPath)) return false;
+  const source = fs.readFileSync(metroPath, 'utf8');
+  if (source.includes('withRust')) return true;
+  const defaultExport = /^module\.exports = config;$/m;
+  const metroImport = /^const .* = require\('react-native-monorepo-config'\);$/m;
+  if (!defaultExport.test(source) || !metroImport.test(source)) return false;
+  fs.writeFileSync(metroPath, source
+    .replace(metroImport, (line) => `${line}\nconst { withRust } = require('@rejaul/react-native-rust/metro');`)
+    .replace(defaultExport, 'module.exports = withRust(config);'));
+  return true;
 }
 
 /**
@@ -162,17 +224,16 @@ export function init(): void {
     `${podspecSource[0]}\n  s.vendored_frameworks = "${iosRustBuildPath}/${moduleName}Rust.xcframework"`,
   );
 
-  const rustFiles: Record<string, string> = {
-    'Cargo.toml': `[package]\nname = "${crateDirName}"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\ncrate-type = ["staticlib", "cdylib"]\n\n[dependencies]\nserde = { version = "1", features = ["derive"] }\nserde_json = "1"\n\n[target.'cfg(target_arch = "wasm32")'.dependencies]\nwasm-bindgen = "0.2"\njs-sys = "0.3"\n\n[build-dependencies]\ncbindgen = "0.26"\n`,
-    'build.rs': `use std::path::PathBuf;\n\nfn main() {\n    let crate_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();\n    let output = PathBuf::from(&crate_dir).join("include/rust_api.h");\n    std::fs::create_dir_all(output.parent().unwrap()).unwrap();\n    cbindgen::generate(&crate_dir)\n        .expect("failed to generate the Rust C header")\n        .write_to_file(output);\n}\n`,
-    'cbindgen.toml': `language = "C++"\n`,
-    'src/ffi.rs': renderRustFfiModule(),
-    'README.md': `# Rust core\n\nRust handlers are generated from the TurboModule Spec interface in src/Native${moduleName}.ts. Edit the generated functions under rust/src/api/ and regenerate native glue with npx react-native-rust generate.\n\nRun cargo test --manifest-path rust/Cargo.toml for Rust tests. Build iOS and Android artifacts with npx react-native-rust build ios and npx react-native-rust build android before native app builds. Build the react-native-web WebAssembly package with npx react-native-rust build web (requires wasm-pack and the wasm32-unknown-unknown Rust target).\n`,
-  };
+  const rustFiles = rustCrateFiles(crateDirName, 'rust/index.ts');
+  // From here on the Spec is generated from this file.
+  const interfaceSource = renderInterface(contents.nativeSpec, path.relative(root, projectFiles.nativeSpec), moduleName);
+  rustFiles['index.ts'] = interfaceSource;
 
-  const updates = renderProjectBindings(root, moduleName, methods, true, crateDirName, rustPath);
+  const exportMap = isExportMap(manifest.exports) ? { ...manifest.exports, [webExport]: webExport } : manifest.exports;
+  const updates = renderProjectBindings(root, moduleName, methods, true, crateDirName, rustPath, webImport({ ...manifest, exports: exportMap }, crateDirName));
   updates.set(projectFiles.androidCmake, androidCmake);
   updates.set(projectFiles.podspec, podspec);
+  updates.set(projectFiles.nativeSpec, renderNativeSpec(interfaceSource, 'rust/index.ts', moduleName));
   const cliManifest = readJson(path.join(__dirname, '..', 'package.json'));
   const cliRoot = path.resolve(__dirname, '..');
   const cliIsInstalled = cliRoot.split(path.sep).includes('node_modules');
@@ -181,6 +242,7 @@ export function init(): void {
     : `file:${path.relative(root, cliRoot).split(path.sep).join('/') || '.'}`;
   const updatedManifest: PackageManifest = {
     ...manifest,
+    ...(exportMap ? { exports: exportMap } : {}),
     devDependencies: {
       ...manifest.devDependencies,
       [cliManifest.name as string]: manifest.devDependencies?.[cliManifest.name as string] || cliDependency,
@@ -199,7 +261,7 @@ export function init(): void {
   const rustIsInsideRoot = !toPosixRelative(root, rustPath).startsWith('..');
   if (rustIsInsideRoot) {
     const packageFiles = Array.isArray(updatedManifest.files) ? [...updatedManifest.files] : [];
-    for (const filePath of ['rust/', 'rust/build/', 'rust/include/']) {
+    for (const filePath of ['rust/', 'rust/build/', 'rust/include/', '!rust/target/', '!rust/build/hot/', '!rust/build/ios/simulator/']) {
       if (!packageFiles.includes(filePath)) packageFiles.push(filePath);
     }
     updatedManifest.files = packageFiles;
@@ -217,6 +279,13 @@ export function init(): void {
     }
   }
 
+  // Keeps the template's `yarn lint` from checking compiled output.
+  const eslintPath = path.join(root, 'eslint.config.mjs');
+  if (rustIsInsideRoot && fs.existsSync(eslintPath)) {
+    updates.set(eslintPath, fs.readFileSync(eslintPath, 'utf8')
+      .replace("ignores: ['node_modules/', 'lib/']", "ignores: ['node_modules/', 'lib/', 'rust/build/', 'rust/target/']"));
+  }
+
   for (const [relativePath, fileContents] of Object.entries(rustFiles)) {
     const outputPath = path.join(rustPath, relativePath);
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -228,6 +297,10 @@ export function init(): void {
   }
 
   console.log(`Generated ${methods.length} Rust handler(s) and native bindings from Spec.`);
+  console.log('Declare functions in rust/index.ts and implement them in rust/src/api/.');
+  if (!enableExampleMetro(root)) {
+    console.log('ACTION NEEDED: wrap the config exported by the example app\'s metro.config.js in withRust() from \'@rejaul/react-native-rust/metro\' to apply Rust changes while the app runs.');
+  }
   console.log('Run `npx react-native-rust build ios` or `npx react-native-rust build android` before building the React Native app.');
 }
 
@@ -239,12 +312,14 @@ export function generate(): void {
     throw new Error('Rust is not initialized. Run `npx react-native-rust init` first.');
   }
   const nativeSpecPath = path.join(root, 'src', `Native${moduleName}.ts`);
-  const methods = parseSpec(fs.readFileSync(nativeSpecPath, 'utf8'), path.relative(root, nativeSpecPath));
-  const updates = renderProjectBindings(root, moduleName, methods, false, readCrateName(rustPath), rustPath);
-  for (const [filePath, fileContents] of updates) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, fileContents);
-  }
+  const interfacePath = libraryInterfacePath(root, rustPath);
+  const spec = interfacePath
+    ? renderNativeSpec(fs.readFileSync(interfacePath, 'utf8'), 'rust/index.ts', moduleName)
+    : fs.readFileSync(nativeSpecPath, 'utf8');
+  const methods = parseSpec(spec, interfacePath ? 'rust/index.ts' : path.relative(root, nativeSpecPath));
+  const updates = renderProjectBindings(root, moduleName, methods, false, readCrateName(rustPath), rustPath, webImport(manifest, readCrateName(rustPath)));
+  if (interfacePath) updates.set(nativeSpecPath, spec);
+  for (const [filePath, fileContents] of updates) writeIfChanged(filePath, fileContents);
   console.log(`Regenerated Rust, C++, and TypeScript glue for ${methods.length} Spec method(s).`);
 }
 
@@ -295,17 +370,20 @@ export function build(platform: string | undefined): void {
     throw new Error('Rust is not initialized. Run `npx react-native-rust init` first.');
   }
   const crateName = readCrateName(rustRoot);
+  // Lets a debug app tell whether a hot-reloaded library is newer than the one linked into it.
+  const env = { RNRS_BUILD_TIME: String(Date.now()) };
   const releasePath = (target: string) => path.join(rustRoot, 'target', target, 'release', `lib${crateName}.a`);
-  // Keeps the generated CMakeLists.txt's IMPORTED_LOCATION resolvable even if the symlink `init`
-  // created (see resolveOutsideReference) is missing, e.g. after a fresh clone where symlinks
-  // weren't preserved. A no-op in library mode, where rustRoot is inside root and no symlink is
+  // Keeps the generated CMakeLists.txt's IMPORTED_LOCATION and the C++ header's `rust_api.h`
+  // include resolvable even if the symlinks `init` created (see resolveOutsideReference) are
+  // missing: they are git-ignored, so a fresh clone never has them. A no-op in library mode, where rustRoot is inside root and no symlink is
   // used. CMake/clang correctly follow this real symlink even when reached through the
   // node_modules `file:` symlink app-local mode's generated package is installed as.
   resolveOutsideReference(root, path.join(rustRoot, 'build', 'android'), 'rust-build-android');
+  resolveOutsideReference(root, path.join(rustRoot, 'include'), 'rust-include');
 
   if (platform === 'ios') {
     for (const target of iosTargets) {
-      const result = run('cargo', ['build', '--release', '--target', target, '--manifest-path', manifestPath], { inherit: true });
+      const result = run('cargo', ['build', '--release', '--target', target, '--manifest-path', manifestPath], { inherit: true, env });
       if (!result.ok) throw new Error(`iOS build failed for ${target}: ${result.message}`);
     }
     const buildPath = path.join(rustRoot, 'build', 'ios');
@@ -346,7 +424,7 @@ export function build(platform: string | undefined): void {
       fs.mkdirSync(path.dirname(podFrameworkPath), { recursive: true });
       fs.cpSync(frameworkPath, podFrameworkPath, { recursive: true });
     }
-    console.log(`Built ${path.relative(root, frameworkPath)} for ${manifest.name}.`);
+    console.log(`Built ${path.relative(path.dirname(rustRoot), frameworkPath)} for ${manifest.name}.`);
     return;
   }
 
@@ -357,7 +435,7 @@ export function build(platform: string | undefined): void {
       '-t', 'x86',
       '-t', 'x86_64',
       'build', '--release',
-    ], { inherit: true, cwd: rustRoot });
+    ], { inherit: true, cwd: rustRoot, env });
     if (!result.ok) throw new Error(`Android build failed: ${result.message}`);
     for (const [abi, target] of androidTargets) {
       const outputDirectory = path.join(rustRoot, 'build', 'android', abi);
@@ -383,6 +461,10 @@ export interface WatchHandle {
 }
 
 export interface WatchOptions {
+  /** The file whose changes regenerate the bindings. Defaults to the module's own Spec. */
+  specPath?: string;
+  /** Called before `generate()`. App mode uses it to rewrite the module's Spec from `rust/index.ts`. */
+  beforeGenerate?: () => void;
   /**
    * Called after a Spec change triggers a successful `generate()`. App-local mode uses this to
    * also re-run React Native's own Codegen, matching what the `generate` command already does.
@@ -393,10 +475,10 @@ export interface WatchOptions {
 
 /**
  * Watches the Spec file and `rust/` sources for changes and reacts automatically: a Spec change
- * re-runs `generate()` (preserving hand-written Rust handler bodies, as it always has); any
- * change then runs an incremental `cargo build` for fast compiler feedback. Rust/C++ are native
- * code — a running app cannot hot-swap them, so each cycle ends with a message telling the
- * developer to rebuild and reinstall the platform target to see the change in a running app.
+ * re-runs `generate()` (preserving hand-written Rust handler bodies, as it always has). Any
+ * change then rebuilds the crate for each debug app that is using it and hot-reloads the result
+ * there (see `dev/hotReload.ts`). With no such app, it runs a host `cargo build` for compiler
+ * feedback. An app whose C++ glue predates a Spec change cannot be hot-reloaded and is reported.
  */
 export function watch(options: WatchOptions = {}): WatchHandle {
   const { root, manifest, moduleName } = packageRoot();
@@ -406,16 +488,46 @@ export function watch(options: WatchOptions = {}): WatchHandle {
     throw new Error('Rust is not initialized. Run `npx react-native-rust init` first.');
   }
   const log = options.log || console.log;
-  const target: WatchTarget = { rustRoot, specPath: path.join(root, 'src', `Native${moduleName}.ts`) };
+  const nativeSpecPath = path.join(root, 'src', `Native${moduleName}.ts`);
+  const target: WatchTarget = { rustRoot, specPath: options.specPath || libraryInterfacePath(root, rustRoot) || nativeSpecPath };
+  const projectRoot = path.dirname(rustRoot);
 
+  const cppSourcePath = path.join(root, 'cpp', `${moduleName}Impl.cpp`);
   let pendingKinds = new Set<ChangeKind>();
+  // A failed generation is retried on the next change: the fix is often in a .rs file.
+  let specIsStale = false;
+
+  /** Builds once per target, then updates each app. Returns false if any build failed. */
+  function hotReload(apps: HotApp[]): boolean {
+    const buildTime = Date.now();
+    let updated = 0;
+    for (const rustTarget of new Set(apps.map((app) => app.target))) {
+      const libraryPath = buildHotLibrary(rustRoot, readCrateName(rustRoot), rustTarget, buildTime);
+      if (!libraryPath) return false;
+      for (const app of apps.filter((candidate) => candidate.target === rustTarget)) {
+        try {
+          app.install(libraryPath, `lib-${buildTime}${path.extname(libraryPath)}`);
+          updated += 1;
+          log(`[Rust] Hot-reloaded ${app.label}.`);
+        } catch (error) {
+          log(`[Rust] Could not hot-reload ${app.label}: ${(error as Error).message}`);
+        }
+      }
+    }
+    const hotModule = updated > 0 ? findHotModule(rustRoot) : null;
+    if (hotModule) writeHotModule(hotModule, buildTime);
+    return true;
+  }
 
   async function runWatchCycle(kinds: Set<ChangeKind>): Promise<void> {
-    if (kinds.has('spec')) {
+    if (kinds.has('spec') || specIsStale) {
+      specIsStale = true;
       log('[RN Rust] Spec changed. Regenerating native bindings...');
       try {
+        options.beforeGenerate?.();
         generate();
         options.onGenerated?.();
+        specIsStale = false;
       } catch (error) {
         log('[RN Rust] Code generation failed.');
         log('Possible causes:');
@@ -432,16 +544,24 @@ export function watch(options: WatchOptions = {}): WatchHandle {
 
     log('[Rust] Building...');
     const start = Date.now();
-    const result = run('cargo', ['build', '--manifest-path', cargoManifest], { inherit: true });
-    const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-    if (!result.ok) {
+    const abi = abiFingerprint(parseSpec(fs.readFileSync(nativeSpecPath, 'utf8'), path.relative(root, nativeSpecPath)));
+    const apps = findHotApps(readCrateName(rustRoot), cppSourcePath);
+    const compatible = apps.filter((app) => app.abi === abi);
+    const ok = compatible.length > 0
+      ? hotReload(compatible)
+      : run('cargo', ['build', '--manifest-path', cargoManifest], { inherit: true }).ok;
+    if (!ok) {
       log('[Rust] Build failed.');
       log('[Rust] Waiting for changes...');
       return;
     }
-    log(`[Rust] Build completed in ${elapsed}s`);
-    log('[Rust] Native library updated.');
-    log('[RN Rust] Native code cannot hot-swap into a running app: run `npm run rust:build:ios` / `rust:build:android` / `rust:build:web` and reinstall (or refresh the browser tab, for react-native-web) to load this change.');
+    log(`[Rust] Build completed in ${((Date.now() - start) / 1000).toFixed(1)}s`);
+    for (const app of apps.filter((candidate) => candidate.abi !== abi)) {
+      log(`[RN Rust] The Spec changed since ${app.label} was built. Run \`npm run rust:build:${app.platform}\`, then rebuild the app.`);
+    }
+    if (apps.length === 0) {
+      log('[RN Rust] No running debug app found to hot-reload. Run `npm run rust:build:ios` / `rust:build:android` and start the app on a simulator, emulator, or Android device.');
+    }
     log('[Rust] Waiting for changes...');
   }
 
@@ -460,7 +580,7 @@ export function watch(options: WatchOptions = {}): WatchHandle {
     },
   });
 
-  log(`[Rust] Watching ${path.relative(process.cwd(), rustRoot) || 'rust'}/ and ${path.relative(process.cwd(), target.specPath)}`);
+  log(`[Rust] Watching ${path.relative(projectRoot, rustRoot)}/ and ${path.relative(projectRoot, target.specPath)}`);
   log('[Rust] Waiting for changes...');
 
   return { stop: () => watcher.close() };

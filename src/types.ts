@@ -12,6 +12,7 @@ export interface PackageManifest {
   peerDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
   files?: string[];
+  exports?: unknown;
   codegenConfig?: Record<string, unknown>;
   /** Optional react-native-rust project configuration. */
   reactNativeRust?: {
@@ -26,6 +27,8 @@ export interface RunOptions {
   cwd?: string;
   /** When true, the child process shares this process's stdio instead of being captured. */
   inherit?: boolean;
+  /** Extra environment variables for the child process. */
+  env?: Record<string, string>;
 }
 
 /** The outcome of running an external command via {@link run}. */

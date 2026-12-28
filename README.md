@@ -45,7 +45,7 @@ Run from the parent folder where you want the library created:
 npx --yes @rejaul/react-native-rust create react-native-awesome-library
 ```
 
-The command runs `create-react-native-library`. In its prompts, select a **TurboModule using C++**. The CLI then initializes Rust from the generated TypeScript `Spec` and configures the C ABI, C++ methods, TypeScript wrappers, iOS CocoaPods linkage, Android CMake linkage, npm scripts, and Rust output ignore rules.
+The command runs `create-react-native-library`. In its prompts, select a **TurboModule using C++**. The CLI then initializes Rust from the generated TypeScript `Spec` and configures the C ABI, C++ methods, TypeScript wrappers, iOS CocoaPods linkage, Android CMake linkage, npm scripts, Rust output ignore rules, and hot reload in the `example/` app (`withRust()` in its `metro.config.js`).
 
 Install the generated project's dependencies:
 
@@ -71,15 +71,15 @@ npx react-native-rust init
 
 ## Add Rust functions
 
-The TypeScript `Spec` is the API source of truth. For example, declare a method in `src/NativeAwesomeLibrary.ts`:
+The interface in `rust/index.ts` is the API source of truth. For example, declare a method:
 
 ```ts
-export interface Spec extends TurboModule {
+export interface AwesomeLibraryApi {
   multiply(a: number, b: number): number;
 }
 ```
 
-Generate Rust and native glue from the library root:
+Generate Rust, native glue, and React Native Codegen output from the library root (or just save the file while the example app's Metro server runs):
 
 ```sh
 yarn rust:generate
@@ -93,7 +93,7 @@ pub fn multiply(a: f64, b: f64) -> f64 {
 }
 ```
 
-The generated Rust ABI wrapper, C++ TurboModule method, and TypeScript wrapper connect this function to React Native. Do not hand-edit generated C++ or wrapper code. After changing the `Spec`, run `yarn rust:generate` again. Existing Rust function bodies are preserved, and signature mismatches are reported.
+The generated Rust ABI wrapper, C++ TurboModule method, and TypeScript wrapper connect this function to React Native. Do not hand-edit generated C++, wrapper code, or `src/Native<Name>.ts`, which is generated from `rust/index.ts`. After changing the interface, run `yarn rust:generate` again. Existing Rust function bodies are preserved, and signature mismatches are reported.
 
 Run Rust tests with:
 
@@ -110,24 +110,56 @@ npx react-native-rust init --app
 npm install
 ```
 
-The command creates a private local TurboModule package in `.rust-native/` (hidden, generated C++/TurboModule glue only — never hand-edit it), and puts the Rust crate itself at the app's own root, `rust/`, alongside `android/` and `ios/`. It adds `.rust-native/` to the app as a local dependency and generates its C++ bridge. It does not publish a separate library. App-local mode currently supports C++ TurboModule apps with both Android and iOS projects.
+Everything you write is in `rust/`. The TurboModule code that connects it to React Native is generated in `rust/build/`, which git ignores:
 
 ```
 my-app/
-├── rust/                ← edit this: your Rust crate
-│   ├── Cargo.toml
-│   └── src/api/
-├── .rust-native/         ← generated TurboModule glue; do not edit
+├── rust/
+│   ├── index.ts         ← your TypeScript interface
+│   ├── src/api/*.rs     ← your Rust functions, one file per method
+│   ├── Cargo.toml       ← your Rust dependencies
+│   └── build/           ← generated; do not edit or commit
 ├── android/
 ├── ios/
+├── metro.config.js
+├── react-native.config.js   ← links rust/build/native
 └── package.json
 ```
 
-Edit `.rust-native/src/NativeRustApp.ts` to declare methods, then implement their generated handlers under `rust/src/api/`. From the app root, regenerate the bindings and React Native Codegen output with:
+`init --app` also creates `react-native.config.js` and wraps `metro.config.js` in `withRust()`. If you have customized either file, it leaves it alone and prints what to add. Apps need both `android/` and `ios/` projects.
+
+**1. Declare a function** in `rust/index.ts`. The file must export exactly one interface, with any name. Use `object` for JSON objects; see [Supported types](#supported-types).
+
+```ts
+export interface RustApi {
+  multiply(a: number, b: number): number;
+  greet(name: string): string;
+}
+
+export * from './build/native/src';
+```
+
+**2. Generate the Rust templates.** This happens on save while Metro runs, or run it yourself:
 
 ```sh
 npm run rust:generate
 ```
+
+**3. Write the Rust code** in the new file, `rust/src/api/greet.rs`. Generating again never overwrites it. If you change a method's signature in the interface, the command prints the new Rust signature to use.
+
+```rust
+pub fn greet(name: String) -> String {
+    format!("Hello, {name}!")
+}
+```
+
+**4. Use it** in your app:
+
+```tsx
+import { greet } from './rust';
+```
+
+After adding, removing, or changing a method in the interface, rebuild the app once. After that, edits to the Rust code appear in the running app on save.
 
 Build the Rust archive for the target platform, then build and launch the React Native app:
 
@@ -144,7 +176,7 @@ cd ios && pod install && cd ..
 npx react-native run-ios
 ```
 
-The generated module is app-local and can be used from the app's JavaScript imports. The root `example/` project in this repository exercises this workflow.
+After cloning an app, run `rust:build:android` or `rust:build:ios` before building it; that recreates `rust/build/`. The root `example/` project in this repository exercises this workflow. To run it, build the CLI first: `npm install && npm run build` in the repository root, then `npm install` in `example/`.
 
 ## Automatic development mode
 
@@ -152,13 +184,13 @@ The commands above (`rust:generate`, `rust:build:*`) still work exactly as befor
 
 ```
 Legacy workflow:  init → generate → build (repeated by hand after every change)
-New workflow:     init once → npx react-native-rust watch (or npx react-native start, with Metro integration below)
+New workflow:     init and build once → npx react-native start (with withRust below) → save a .rs file → the running app updates
 ```
 
-On every save, the watcher classifies the change and reacts accordingly, matching what a manual run of `generate`/`build` would already produce:
+On every save, the watcher classifies the change and reacts accordingly:
 
-- **A Rust file under `rust/src/`, or `Cargo.toml`/`Cargo.lock`, changes** (an implementation-only edit): it runs an incremental `cargo build` only. Native bindings are not regenerated.
-- **The `Spec` file changes** (a new method, or a signature change): it runs `generate()` first — preserving hand-written Rust handler bodies, exactly like running `rust:generate` by hand — and then `cargo build`.
+- **A Rust file under `rust/src/`, or `Cargo.toml`/`Cargo.lock`, changes** (an implementation-only edit): it runs an incremental build and hot-reloads your running debug app. Native bindings are not regenerated.
+- **The `Spec` file changes** (a new method, or a signature change): it runs `generate()` first — preserving hand-written Rust handler bodies, exactly like running `rust:generate` by hand — and then builds. The app must be rebuilt to pick up the new signatures.
 - Rapid successive saves are debounced and coalesced into one build; a build already in progress is never interrupted, and at most one more run is queued behind it.
 - A failed build or a failed code generation prints the error and keeps watching; it does not crash the process or leave stale generated files.
 
@@ -178,15 +210,62 @@ const { withRust } = require('@rejaul/react-native-rust/metro');
 module.exports = withRust(mergeConfig(getDefaultConfig(__dirname), {}));
 ```
 
-`withRust()` detects your Rust project automatically at `rust/` (both library mode and app-local mode keep it at the project root) and adds it to `watchFolders`; pass `{ rustDir: './rust' }` only if your Rust project lives somewhere non-standard. It starts the watcher only while Metro's dev server is actually serving requests — never during a production/release bundle — and its `[Rust]`/`[RN Rust]` output streams into the same terminal as Metro's own. If Rust hasn't been initialized yet, it no-ops with a one-line notice instead of erroring, so it's safe to add before running `init`.
+`withRust()` detects your Rust project automatically at `rust/` (or `../rust` from a library's `example/` app) and adds it to `watchFolders`; pass `{ rustDir: './rust' }` only if your Rust project lives somewhere non-standard. It starts the watcher only while Metro's dev server is actually serving requests — never during a production/release bundle — and its `[Rust]`/`[RN Rust]` output streams into the same terminal as Metro's own. If Rust hasn't been initialized yet, it no-ops with a one-line notice instead of erroring, so it's safe to add before running `init`.
 
-If Metro integration isn't wired up (or doesn't fit your setup), run `npx react-native-rust watch` in a separate terminal alongside `npx react-native start` — it does the same thing standalone.
+If Metro integration isn't wired up (or doesn't fit your setup), run `npx react-native-rust watch` in a separate terminal alongside `npx react-native start` — it hot-reloads the Rust code the same way, but cannot refresh the screen. The new code runs the next time JavaScript calls it.
 
-**What this does not do:** Rust and C++ are native code. A running Android/iOS app cannot hot-swap a rebuilt native library the way Metro hot-swaps JavaScript. Each cycle rebuilds the Rust crate and prints a reminder that you still need to run `npm run rust:build:ios` / `rust:build:android` and reinstall the app to load the change on a simulator or device. A `Spec` change also regenerates `src/rust-generated.native.tsx`, which Metro's own JS watcher will pick up and Fast Refresh on its own, same as any other JS/TS change.
+### How hot reload works
+
+Build and start the app once in debug mode, as described in [Build and run](#build-and-run). After that, saving a Rust file:
+
+1. builds the crate as a debug dynamic library for the simulator or device the app runs on;
+2. copies it into the app's private storage, where the generated C++ loads it on the next call;
+3. with `withRust()`, triggers Fast Refresh for the components that use the module. Component state is kept, and effects run again.
+
+| Where the app runs | Rust edits | `Spec` changes |
+| --- | --- | --- |
+| iOS simulator (debug) | Hot reload | Rebuild the app |
+| Android emulator or device (debug) | Hot reload | Rebuild the app |
+| Physical iPhone or iPad | Rebuild the app | Rebuild the app |
+| Web | Run `rust:build:web` | Run `rust:build:web` |
+| Release builds | Hot reload is not compiled in | — |
+
+- The app is discovered after it has called a Rust function at least once.
+- Each reload starts with fresh Rust `static` and thread-local values. Promises already running finish on the old code.
+- A changed signature is never loaded into an app built with the old one. The watcher tells you to rebuild instead: run `npm run rust:build:ios` or `rust:build:android`, then rebuild the app.
+- Hot-reloaded code is separate from the archives in `rust/build/`. Run `rust:build:*` before a release build.
+
+### Upgrade an existing project
+
+Projects generated by version 2.0.0 or earlier need new glue. Run `rust:generate`, then `rust:build:ios` and `rust:build:android`, then rebuild the app. This also renames the exported C symbols (`rnrs_multiply` is now `rnrs_<crate>_multiply`) so several Rust-backed libraries can be used in one app. Your handlers in `rust/src/api/` are not changed.
+
+Libraries without a `rust/index.ts` keep using `src/Native<Name>.ts` as their source. To move one to `rust/index.ts`:
+
+1. Create `rust/index.ts` with the methods from the `Spec`, in one exported interface that does not extend `TurboModule`. Write `object` for `CodegenTypes.UnsafeObject`.
+2. In `package.json`, add `"./rust/build/web/pkg/*": "./rust/build/web/pkg/*"` to `exports`, and `"!rust/target/"`, `"!rust/build/hot/"`, and `"!rust/build/ios/simulator/"` to `files`. Without them, the published package cannot load on web and includes build files it does not need.
+3. Wrap the config in `example/metro.config.js` with [`withRust()`](#automatic-development-mode).
+4. Run `rust:generate`. It replaces `src/Native<Name>.ts`.
+
+Apps with a `.rust-native/` folder keep working. To move one to the layout in [Use Rust in an app](#use-rust-in-an-app):
+
+1. Create `rust/index.ts` with the methods from `.rust-native/src/NativeRustApp.ts`, as shown above.
+2. Create `react-native.config.js`:
+
+   ```js
+   module.exports = {
+     dependencies: {
+       'rust-app-native-module': { root: require('path').join(__dirname, 'rust/build/native') },
+     },
+   };
+   ```
+
+3. Remove `rust-app-native-module` from `package.json`, delete `.rust-native/`, and run `npm install`.
+4. Import from `./rust` instead of `rust-app-native-module`.
+5. Run `rust:build:android` and `rust:build:ios`, then `pod install`, and rebuild the app.
 
 ## Build and run
 
-Run these commands from the library root. Generate TurboModule Codegen output with `yarn prepare` before building the host app.
+Run these commands from the library root.
 
 ### Android
 
@@ -201,7 +280,6 @@ Build the Rust archives and generate native Codegen output:
 
 ```sh
 yarn rust:build:android
-yarn prepare
 ```
 
 With an emulator running, start Metro in one terminal and launch Android from another:
@@ -222,7 +300,6 @@ Build the Rust XCFramework and generate native Codegen output:
 
 ```sh
 yarn rust:build:ios
-yarn prepare
 ```
 
 Install pods for the example app:
@@ -279,7 +356,7 @@ The generator supports these TypeScript-to-Rust/C++ mappings:
 | `boolean` | `bool` | `bool` |
 | `string` | `String` | `jsi::String` |
 | `T[]`, `Array<T>`, `ReadonlyArray<T>` | `serde_json::Value` | `jsi::Array` |
-| `CodegenTypes.UnsafeObject` | `serde_json::Value` | `jsi::Object` |
+| `CodegenTypes.UnsafeObject` (`object` in an app's `rust/index.ts`) | `serde_json::Value` | `jsi::Object` |
 | `void` return | `()` | `void` |
 | `Promise<T>` return | `Result<T, String>` | `jsi::Value` |
 | `(args) => void` parameter | `&mut dyn FnMut(args)` | `jsi::Function` |
@@ -315,14 +392,14 @@ Pushing a version tag such as `v1.0.2` runs [`.github/workflows/publish.yml`](.g
 ## Troubleshooting
 
 - `cargo: command not found`: install Rust with `rustup`, then open a new terminal or run `source "$HOME/.cargo/env"`.
-- Android CMake cannot find `android/generated/jni`: run `yarn prepare` from the library root.
+- Android CMake cannot find `android/generated/jni`: run `yarn rust:build:android` from the library root, after `yarn install`.
 - Android CMake cannot find a Rust `.a` archive: run `yarn rust:build:android` before launching the example.
 - iOS reports a missing Rust XCFramework: run `yarn rust:build:ios`, then `pod install` in `example/ios`.
 - `wasm-pack: command not found`: install it with `cargo install wasm-pack`, or run `react-native-rust doctor web` to check both prerequisites.
 - The web app throws "Call and await initRustWeb()...": await `initRustWeb()` once before calling any other generated function; loading the `.wasm` file is asynchronous even though the generated calls are not.
 - A React Native type is reported as unsupported: check the mappings and signature restrictions in [Supported types](#supported-types).
 - `react-native-rust watch` prints "Rust is not initialized": run `react-native-rust init` (or `init --app`) first; the watcher requires `rust/Cargo.toml` to exist.
-- Changes made in a running app never appear, even after "`[Rust] Build completed`": native code cannot hot-swap into a running process. Run `npm run rust:build:ios` / `rust:build:android` and reinstall the app, as [Automatic development mode](#automatic-development-mode) describes.
+- Rust edits don't appear in the running app: check the watcher's output. "No running debug app found" means the app has not called a Rust function yet, is a release build, runs on a physical iPhone, or was built before hot reload was added (see [Upgrade an existing project](#upgrade-an-existing-project)). "The Spec changed" means the app must be rebuilt.
 - `npx react-native start` doesn't print any `[Rust]` lines: confirm `metro.config.js` calls `withRust(...)` and that `rust/Cargo.toml` exists at the project root; otherwise run `npx react-native-rust watch` in a separate terminal.
 
 ## Contributing

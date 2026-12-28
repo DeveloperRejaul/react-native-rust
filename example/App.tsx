@@ -15,7 +15,7 @@ import {
   isPositive,
   multiply,
   scaleValues,
-} from 'rust-app-native-module';
+} from './rust';
 import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
 import {
   SafeAreaProvider,

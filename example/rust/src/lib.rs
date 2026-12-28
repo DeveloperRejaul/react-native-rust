@@ -2,11 +2,20 @@ mod api;
 mod ffi;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
-pub use ffi::{rnrs_buffer_free, RustBuffer, RustCallback, RustSlice};
+pub use ffi::{rnrs_buffer_free_rust_app_native_module, RustBuffer, RustCallback, RustLibraryInfo, RustSlice};
+
+#[no_mangle]
+pub extern "C" fn rnrs_library_info_rust_app_native_module() -> ffi::RustLibraryInfo {
+    ffi::RustLibraryInfo {
+        abi: 0x32aa831c5a12fadb,
+        // Set by react-native-rust build/watch; zero when Cargo is run directly.
+        build_time: option_env!("RNRS_BUILD_TIME").and_then(|time| time.parse().ok()).unwrap_or(0),
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_multiply(a: ffi::RustSlice, b: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_multiply(a: ffi::RustSlice, b: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let a: f64 = unsafe { ffi::decode_json(a) }?;
         let b: f64 = unsafe { ffi::decode_json(b) }?;
@@ -16,7 +25,7 @@ pub extern "C" fn rnrs_multiply(a: ffi::RustSlice, b: ffi::RustSlice) -> ffi::Ru
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_is_positive(value: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_is_positive(value: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let value: f64 = unsafe { ffi::decode_json(value) }?;
         Ok(api::is_positive::is_positive(value))
@@ -25,7 +34,7 @@ pub extern "C" fn rnrs_is_positive(value: ffi::RustSlice) -> ffi::RustBuffer {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_greet(name: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_greet(name: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let name: String = unsafe { ffi::decode_json(name) }?;
         Ok(api::greet::greet(name))
@@ -34,7 +43,7 @@ pub extern "C" fn rnrs_greet(name: ffi::RustSlice) -> ffi::RustBuffer {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_scale_values(values: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_scale_values(values: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let values: serde_json::Value = unsafe { ffi::decode_json(values) }?;
         Ok(api::scale_values::scale_values(values))
@@ -43,7 +52,7 @@ pub extern "C" fn rnrs_scale_values(values: ffi::RustSlice) -> ffi::RustBuffer {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_annotate_object(value: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_annotate_object(value: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let value: serde_json::Value = unsafe { ffi::decode_json(value) }?;
         Ok(api::annotate_object::annotate_object(value))
@@ -52,7 +61,7 @@ pub extern "C" fn rnrs_annotate_object(value: ffi::RustSlice) -> ffi::RustBuffer
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_calculate_async(value: ffi::RustSlice) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_calculate_async(value: ffi::RustSlice) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let value: f64 = unsafe { ffi::decode_json(value) }?;
         api::calculate_async::calculate_async(value)
@@ -61,7 +70,7 @@ pub extern "C" fn rnrs_calculate_async(value: ffi::RustSlice) -> ffi::RustBuffer
 
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn rnrs_inspect_with_callback(value: ffi::RustSlice, callback: ffi::RustCallback) -> ffi::RustBuffer {
+pub extern "C" fn rnrs_rust_app_native_module_inspect_with_callback(value: ffi::RustSlice, callback: ffi::RustCallback) -> ffi::RustBuffer {
     ffi::catch_json(|| {
         let value: serde_json::Value = unsafe { ffi::decode_json(value) }?;
         let mut callback_callback = |label: String, score: f64, active: bool, details: serde_json::Value| {

@@ -26,6 +26,14 @@ pub struct RustCallback {
     pub invoke: unsafe extern "C" fn(*mut c_void, RustSlice),
 }
 
+/// Identifies a compiled library so debug builds can hot-reload it safely.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RustLibraryInfo {
+    pub abi: u64,
+    pub build_time: u64,
+}
+
 pub unsafe fn decode_json<T: DeserializeOwned>(value: RustSlice) -> Result<T, String> {
     let bytes = if value.len == 0 {
         &[]
@@ -66,7 +74,7 @@ pub fn catch_json<T: Serialize>(call: impl FnOnce() -> Result<T, String>) -> Rus
 }
 
 #[no_mangle]
-pub extern "C" fn rnrs_buffer_free(buffer: RustBuffer) {
+pub extern "C" fn rnrs_buffer_free_react_native_awesome_library(buffer: RustBuffer) {
     if !buffer.data.is_null() {
         unsafe {
             drop(Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity));

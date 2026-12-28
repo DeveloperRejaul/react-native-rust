@@ -3,8 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { init, generate, doctor, build, watch } from './react-native-rust-lib';
-import { appModuleRoot, initApp, inDirectory, runCodegen } from './app';
+import { init, doctor, build, watch } from './react-native-rust-lib';
+import { findAppModule, generateApp, generateLibrary, initApp, inDirectory, runCodegen, runLibraryCodegen, syncAppModule } from './app';
 
 /** Prints the CLI's top-level usage help to stdout. */
 function printHelp(): void {
@@ -19,7 +19,7 @@ Usage:
   react-native-rust build ios        Build an iOS XCFramework
   react-native-rust build android    Build Android static archives for supported ABIs
   react-native-rust build web        Build a WebAssembly package for react-native-web
-  react-native-rust watch            Watch the Spec and rust/ for changes and rebuild automatically
+  react-native-rust watch            Watch the Spec and rust/, rebuild, and hot-reload running debug apps
   react-native-rust --help           Show this help
 
 Create a library first with the C++ module template from:
@@ -63,7 +63,7 @@ function createProject(projectName: string | undefined): void {
   console.log(`Created ${projectName}. Next run \`cd ${projectName} && yarn install\`.`);
 }
 
-/** Parses argv and dispatches to the matching command. Library-mode commands run in place; app-local commands run inside `native/rust-module/`. */
+/** Parses argv and dispatches to the matching command. Library-mode commands run in place; app-local commands run inside the app's generated package. */
 function main(args: string[]): void {
   const [command, option] = args;
   if (!command || command === '--help' || command === '-h') return printHelp();
@@ -74,31 +74,42 @@ function main(args: string[]): void {
     return init();
   }
   const appRoot = process.cwd();
-  const appModule = appModuleRoot(appRoot);
+  const appModule = findAppModule(appRoot);
   if (command === 'generate') {
-    if (!appModule) return generate();
-    return inDirectory(appModule, () => {
-      generate();
-      runCodegen(appRoot, appModule);
-    });
+    return appModule ? generateApp(appRoot, appModule) : generateLibrary();
   }
   if (command === 'doctor') {
     if (option && option !== 'ios' && option !== 'android' && option !== 'web') {
       throw new Error('Choose a doctor target: ios, android, or web.');
     }
     const target = option as 'ios' | 'android' | 'web' | undefined;
-    return appModule ? inDirectory(appModule, () => doctor(target)) : doctor(target);
+    if (!appModule) return doctor(target);
+    syncAppModule(appRoot, appModule);
+    return inDirectory(appModule.root, () => doctor(target));
   }
   if (command === 'build') {
-    if (!appModule) return build(option);
-    runCodegen(appRoot, appModule);
-    return inDirectory(appModule, () => build(option));
+    if (!appModule) {
+      // The iOS and Android builds also need Codegen output, which is git-ignored.
+      if (option === 'ios' || option === 'android') generateLibrary();
+      return build(option);
+    }
+    // The package is git-ignored, so a fresh clone has none until it is generated here.
+    if (appModule.specPath) generateApp(appRoot, appModule);
+    else runCodegen(appRoot, appModule.root);
+    return inDirectory(appModule.root, () => build(option));
   }
   if (command === 'watch') {
     // The watcher runs for the life of the process, so (unlike the other app-local commands)
     // it changes into the module directory permanently instead of restoring cwd afterward.
-    if (appModule) process.chdir(appModule);
-    const handle = watch(appModule ? { onGenerated: () => runCodegen(appRoot, appModule) } : {});
+    if (appModule) {
+      if (appModule.specPath && !fs.existsSync(appModule.root)) generateApp(appRoot, appModule);
+      process.chdir(appModule.root);
+    }
+    const handle = watch(appModule ? {
+      specPath: appModule.specPath,
+      beforeGenerate: () => syncAppModule(appRoot, appModule),
+      onGenerated: () => runCodegen(appRoot, appModule.root),
+    } : { onGenerated: runLibraryCodegen });
     const shutdown = (signal: string): void => {
       console.log(`\n[Rust] Received ${signal}, stopping watcher...`);
       handle.stop().finally(() => process.exit(0));
