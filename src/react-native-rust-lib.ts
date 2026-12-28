@@ -580,8 +580,11 @@ export function watch(options: WatchOptions = {}): WatchHandle {
     },
   });
 
-  log(`[Rust] Watching ${path.relative(projectRoot, rustRoot)}/ and ${path.relative(projectRoot, target.specPath)}`);
-  log('[Rust] Waiting for changes...');
+  // A save made before the watcher is ready is missed, so do not invite one until then.
+  watcher.once('ready', () => {
+    log(`[Rust] Watching ${path.relative(projectRoot, rustRoot)}/ and ${path.relative(projectRoot, target.specPath)}`);
+    log('[Rust] Waiting for changes...');
+  });
 
   return { stop: () => watcher.close() };
 }

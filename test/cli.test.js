@@ -650,6 +650,31 @@ test('watch creates a Rust template when a method is added to an app interface, 
   assert.equal(await exited, 0);
 });
 
+test('watch says it is waiting for changes only once saves are noticed', async () => {
+  const directory = createLibrary();
+  assert.equal(runCli(directory, 'init').status, 0);
+  // Prints a line when the file watcher is ready. Earlier saves can be missed.
+  const preloadPath = path.join(directory, 'report-ready.js');
+  fs.writeFileSync(preloadPath, [
+    `const chokidar = require(${JSON.stringify(require.resolve('chokidar'))});`,
+    'const { watch } = chokidar;',
+    "chokidar.watch = (...args) => watch(...args).once('ready', () => console.log('watcher ready'));",
+    '',
+  ].join('\n'));
+  const child = spawn(process.execPath, ['--require', preloadPath, cliPath, 'watch'], { cwd: directory });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+
+  try {
+    await waitForOutput(() => output, /watcher ready[\s\S]*\[Rust\] Watching[\s\S]*\[Rust\] Waiting for changes/);
+  } finally {
+    child.kill('SIGINT');
+  }
+  assert.equal(await exited, 0);
+});
+
 test('watch reports a failed build without crashing and recovers once the Rust code is fixed', async () => {
   const directory = createLibrary();
   assert.equal(runCli(directory, 'init').status, 0);
