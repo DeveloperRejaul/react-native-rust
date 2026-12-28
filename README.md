@@ -1,8 +1,26 @@
 # @rejaul/react-native-rust
 
-Generate Rust functions and native bindings from a React Native TurboModule TypeScript `Spec`. Write the API in TypeScript, implement its logic in Rust, and use the generated C ABI and C++ TurboModule bridge to call it from React Native.
+Write Rust functions and call them from React Native. You declare the API as a TypeScript interface in `rust/index.ts`; the CLI generates the Rust function templates and all the native code that connects them to your app.
 
-The CLI currently targets the **C++ TurboModule** template created by [`create-react-native-library`](https://www.npmjs.com/package/create-react-native-library).
+```ts
+// rust/index.ts: you declare the function
+export interface RustApi {
+  greet(name: string): string;
+}
+```
+
+```rust
+// rust/src/api/greet.rs: the template is generated, you write the body
+pub fn greet(name: String) -> String {
+    format!("Hello, {name}!")
+}
+```
+
+- **Hot reload:** save a Rust function and the running debug app updates, without a native rebuild. See [where it works](#how-hot-reload-works).
+- **Libraries:** adds Rust to the **C++ TurboModule** template created by [`create-react-native-library`](https://www.npmjs.com/package/create-react-native-library), for Android, iOS, and web. See [Create a library](#create-a-library).
+- **Apps:** adds Rust to a React Native Community CLI app, for Android and iOS. See [Use Rust in an app](#use-rust-in-an-app).
+
+Upgrading from 2.0.0 or earlier? See [Upgrade an existing project](#upgrade-an-existing-project).
 
 ## Screenshots
 
@@ -20,6 +38,8 @@ The generated [`react-native-awesome-library-example`](react-native-awesome-libr
 - [Add Rust functions](#add-rust-functions)
 - [Use Rust in an app](#use-rust-in-an-app)
 - [Automatic development mode](#automatic-development-mode)
+  - [How hot reload works](#how-hot-reload-works)
+  - [Upgrade an existing project](#upgrade-an-existing-project)
 - [Build and run](#build-and-run)
 - [Supported types](#supported-types)
 - [Publish](#publish)
@@ -45,7 +65,7 @@ Run from the parent folder where you want the library created:
 npx --yes @rejaul/react-native-rust create react-native-awesome-library
 ```
 
-The command runs `create-react-native-library`. In its prompts, select a **TurboModule using C++**. The CLI then initializes Rust from the generated TypeScript `Spec` and configures the C ABI, C++ methods, TypeScript wrappers, iOS CocoaPods linkage, Android CMake linkage, npm scripts, Rust output ignore rules, and hot reload in the `example/` app (`withRust()` in its `metro.config.js`).
+The command runs `create-react-native-library`. In its prompts, select a **TurboModule using C++**. The CLI then creates `rust/index.ts` from the template's TypeScript `Spec` and configures the C ABI, C++ methods, TypeScript wrappers, iOS CocoaPods linkage, Android CMake linkage, npm scripts, Rust output ignore rules, and hot reload in the `example/` app (`withRust()` in its `metro.config.js`).
 
 Install the generated project's dependencies:
 
@@ -57,7 +77,7 @@ yarn install
 To run the CLI from its source checkout before publishing, build it once (`npm run build` from the checkout root), then invoke the compiled output by path from the desired parent folder:
 
 ```sh
-node /path/to/rust_to_cpp/dist/react-native-rust.js create react-native-awesome-library
+node /path/to/react-native-rust/dist/react-native-rust.js create react-native-awesome-library
 ```
 
 To add Rust support to an existing C++ TurboModule library, install the CLI and initialize it from that library's root:
@@ -180,17 +200,17 @@ After cloning an app, run `rust:build:android` or `rust:build:ios` before buildi
 
 ## Automatic development mode
 
-The commands above (`rust:generate`, `rust:build:*`) still work exactly as before and remain fully supported. For day-to-day development, `react-native-rust watch` runs instead, watching the `Spec` and `rust/` and reacting automatically:
+The commands above (`rust:generate`, `rust:build:*`) still work exactly as before and remain fully supported. For day-to-day development, `react-native-rust watch` runs instead, watching `rust/`, including the interface in `rust/index.ts`, and reacting automatically:
 
 ```
-Legacy workflow:  init → generate → build (repeated by hand after every change)
-New workflow:     init and build once → npx react-native start (with withRust below) → save a .rs file → the running app updates
+By hand:          init → generate → build (repeated by hand after every change)
+With the watcher: init and build once → npx react-native start (with withRust below) → save a .rs file → the running app updates
 ```
 
 On every save, the watcher classifies the change and reacts accordingly:
 
 - **A Rust file under `rust/src/`, or `Cargo.toml`/`Cargo.lock`, changes** (an implementation-only edit): it runs an incremental build and hot-reloads your running debug app. Native bindings are not regenerated.
-- **The `Spec` file changes** (a new method, or a signature change): it runs `generate()` first — preserving hand-written Rust handler bodies, exactly like running `rust:generate` by hand — and then builds. The app must be rebuilt to pick up the new signatures.
+- **The interface in `rust/index.ts` changes** (a new method, or a signature change): it generates code first, exactly like `rust:generate`, keeping your Rust function bodies, and then builds. The app must be rebuilt to pick up the new signatures.
 - Rapid successive saves are debounced and coalesced into one build; a build already in progress is never interrupted, and at most one more run is queued behind it.
 - A failed build or a failed code generation prints the error and keeps watching; it does not crash the process or leave stale generated files.
 
@@ -222,7 +242,7 @@ Build and start the app once in debug mode, as described in [Build and run](#bui
 2. copies it into the app's private storage, where the generated C++ loads it on the next call;
 3. with `withRust()`, triggers Fast Refresh for the components that use the module. Component state is kept, and effects run again.
 
-| Where the app runs | Rust edits | `Spec` changes |
+| Where the app runs | Rust edits | Interface changes |
 | --- | --- | --- |
 | iOS simulator (debug) | Hot reload | Rebuild the app |
 | Android emulator or device (debug) | Hot reload | Rebuild the app |
@@ -337,7 +357,7 @@ Build the WebAssembly package:
 yarn rust:build:web
 ```
 
-This compiles `rust/` to `rust/build/web/pkg/` with `wasm-pack build --target web`, reusing the same `rust/src/api/<method>.rs` handlers as native — no separate implementation is needed. It replaces the generated `src/rust-generated.tsx` module (used by web bundlers that don't understand Metro's `.native.` file convention, such as Vite or webpack) with a real, WASM-backed implementation instead of the "not supported on native platforms" stub used before this module exists. Call and await its exported `initRustWeb()` once before using any generated function on web, since loading a `.wasm` file is asynchronous:
+This compiles `rust/` to `rust/build/web/pkg/` with `wasm-pack build --target web`, reusing the same `rust/src/api/<method>.rs` handlers as native — no separate implementation is needed. The generated `src/rust-generated.tsx` module loads that package; web bundlers that don't understand Metro's `.native.` file convention, such as Vite or webpack, use it automatically. Run this build before starting the web app. Call and await its exported `initRustWeb()` once before using any generated function on web, since loading a `.wasm` file is asynchronous:
 
 ```ts
 import { initRustWeb, multiply } from 'react-native-awesome-library';
@@ -356,12 +376,12 @@ The generator supports these TypeScript-to-Rust/C++ mappings:
 | `boolean` | `bool` | `bool` |
 | `string` | `String` | `jsi::String` |
 | `T[]`, `Array<T>`, `ReadonlyArray<T>` | `serde_json::Value` | `jsi::Array` |
-| `CodegenTypes.UnsafeObject` (`object` in an app's `rust/index.ts`) | `serde_json::Value` | `jsi::Object` |
+| `object` (`CodegenTypes.UnsafeObject` in a `Spec`) | `serde_json::Value` | `jsi::Object` |
 | `void` return | `()` | `void` |
 | `Promise<T>` return | `Result<T, String>` | `jsi::Value` |
 | `(args) => void` parameter | `&mut dyn FnMut(args)` | `jsi::Function` |
 
-Arrays and `UnsafeObject` values cross the native boundary as JSON, so their contents must be JSON-safe. Promise results may use supported payload types, but nested Promises are not supported. Callbacks are invoked synchronously during the Rust handler call and may have up to four explicitly typed parameters; they must not be retained or called later. Promise methods cannot accept callbacks.
+Arrays and `object` values cross the native boundary as JSON, so their contents must be JSON-safe. Promise results may use supported payload types, but nested Promises are not supported. Callbacks are invoked synchronously during the Rust handler call and may have up to four explicitly typed parameters; they must not be retained or called later. Promise methods cannot accept callbacks.
 
 Typed object structs, optional or rest parameters, destructured parameters, generic methods, and overloads are not supported. Unsupported signatures fail before generated files are changed.
 

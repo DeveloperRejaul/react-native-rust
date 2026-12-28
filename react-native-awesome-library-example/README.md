@@ -1,6 +1,6 @@
 # react-native-awesome-library
 
-A React Native C++ TurboModule library backed by Rust. The TypeScript TurboModule `Spec` is the API contract; Rust implements the logic. [`@rejaul/react-native-rust`](https://www.npmjs.com/package/@rejaul/react-native-rust) generates the C ABI, C++ bridge, and TypeScript wrappers connecting the two, plus a `wasm-bindgen` bridge that reuses the same Rust handlers on `react-native-web`. The `example/` app calls every method on Android, iOS, and web through the generated bridge.
+A React Native C++ TurboModule library backed by Rust. The TypeScript interface in `rust/index.ts` is the API contract; Rust implements the logic. [`@rejaul/react-native-rust`](https://www.npmjs.com/package/@rejaul/react-native-rust) generates the C ABI, C++ bridge, and TypeScript wrappers connecting the two, plus a `wasm-bindgen` bridge that reuses the same Rust handlers on `react-native-web`. The `example/` app calls every method on Android, iOS, and web through the generated bridge.
 
 ## Screenshots
 
@@ -35,34 +35,44 @@ rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-andro
 cargo install cargo-ndk
 ```
 
-The `rust:generate`, `rust:build:ios`, and `rust:build:android` scripts in [`package.json`](package.json) run the `react-native-rust` CLI. They resolve it from `@rejaul/react-native-rust` as a devDependency:
+The `rust:generate`, `rust:build:ios`, and `rust:build:android` scripts in [`package.json`](package.json) run the `react-native-rust` CLI. In this repository the CLI is linked to the parent checkout (`portal:..`), so build it once from the repository root, then install this library's dependencies:
 
 ```sh
-npm install --save-dev @rejaul/react-native-rust
+npm install
+npm run build
+cd react-native-awesome-library-example
+yarn install
 ```
+
+In your own library, install the published CLI instead: `yarn add --dev @rejaul/react-native-rust`.
 
 ## Where To Write Code
 
-The TypeScript interface is the source of truth. This library's [`src/NativeAwesomeLibrary.ts`](src/NativeAwesomeLibrary.ts) already declares one method per supported type, each backed by a Rust handler under `rust/src/api/`:
+The TypeScript interface is the source of truth. This library's [`rust/index.ts`](rust/index.ts) already declares one method per supported type, each backed by a Rust handler under `rust/src/api/`:
 
 ```ts
-export interface Spec extends TurboModule {
+export interface AwesomeLibraryApi {
   multiply(a: number, b: number): number;
   subtract(a: number, b: number): number;
   isPositive(value: number): boolean;
   greet(name: string): string;
   scaleValues(values: number[]): number[];
-  annotateObject(value: CodegenTypes.UnsafeObject): CodegenTypes.UnsafeObject;
+  annotateObject(value: object): object;
   calculateAsync(value: number): Promise<number>;
   inspectWithCallback(
-    value: CodegenTypes.UnsafeObject,
-    callback: (label: string, score: number, active: boolean, details: CodegenTypes.UnsafeObject) => void
+    value: object,
+    callback: (
+      label: string,
+      score: number,
+      active: boolean,
+      details: object
+    ) => void
   ): void;
 }
 ```
 
 - `rust/src/api/multiply.rs`, `subtract.rs`, `is_positive.rs`, `greet.rs`, `scale_values.rs` implement the scalar, string, and array methods.
-- `rust/src/api/annotate_object.rs` implements the `CodegenTypes.UnsafeObject` round trip.
+- `rust/src/api/annotate_object.rs` implements the JSON `object` round trip.
 - `rust/src/api/calculate_async.rs` implements the `Promise<number>` method.
 - `rust/src/api/inspect_with_callback.rs` implements the synchronous-callback method.
 
@@ -74,11 +84,11 @@ pub fn multiply(a: f64, b: f64) -> f64 {
 }
 ```
 
-The generator creates the C ABI functions, C++ TurboModule methods, and TypeScript wrappers. Avoid editing generated C++ or wrapper code directly.
+The generator creates the C ABI functions, C++ TurboModule methods, and TypeScript wrappers. Do not edit generated C++, wrapper code, or `src/NativeAwesomeLibrary.ts`, which is generated from `rust/index.ts`.
 
 ## Add A Function
 
-1. Add a supported method to `Spec` in `src/NativeAwesomeLibrary.ts`. Supported types are `number`, `boolean`, `string`, JSON-safe arrays, `CodegenTypes.UnsafeObject`, `void`, `Promise<T>` over those payload types, and a synchronous callback parameter (up to four explicitly typed parameters, not usable on `Promise` methods). Typed object structs, optional/rest/destructured parameters, generics, and overloads are rejected before any files are generated.
+1. Add a supported method to the interface in `rust/index.ts`. Supported types are `number`, `boolean`, `string`, JSON-safe arrays, `object` (JSON objects), `void`, `Promise<T>` over those payload types, and a synchronous callback parameter (up to four explicitly typed parameters, not usable on `Promise` methods). Typed object structs, optional/rest/destructured parameters, generics, and overloads are rejected before any files are generated.
 2. Regenerate the Rust stub and native/TypeScript glue:
 
 	```sh
@@ -91,6 +101,12 @@ The generator creates the C ABI functions, C++ TurboModule methods, and TypeScri
 	```sh
 	yarn prepare
 	```
+
+5. Run `yarn rust:build:android` or `yarn rust:build:ios`, then rebuild the app. A new or changed method always needs this.
+
+## Edit Rust While The App Runs
+
+The example's `metro.config.js` uses `withRust()`, so `yarn start` also watches `rust/`. Once the debug app is running, save a change to a function body in `rust/src/api/` and the result updates on screen without rebuilding the app. This works on the iOS simulator and on Android debug builds. Physical iPhones and release builds need an app rebuild.
 
 ## Run On Android
 
