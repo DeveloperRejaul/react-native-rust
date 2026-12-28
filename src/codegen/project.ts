@@ -6,7 +6,7 @@ import {
   SOURCE_START,
   SOURCE_END,
 } from './constants';
-import { renderCppMethods, renderRustExports, renderRustHandler, renderRustModuleList, renderRustWasmModule, renderWrappers } from './renderers';
+import { renderCppMethods, renderRustExports, renderRustFfiModule, renderRustHandler, renderRustModuleList, renderRustWasmModule, renderWrappers } from './renderers';
 import { MethodInfo } from './types';
 
 /** Converts a path.relative() result to a forward-slash form suitable for #include/import strings on every OS. */
@@ -150,7 +150,9 @@ export function validateExistingHandler(filePath: string, method: MethodInfo): v
   const expectedSignature = `pub fn ${expected} {`;
   if (normalizeSignature(contents).includes(normalizeSignature(expectedSignature))) return;
   if (!match || normalizeSignature(match[0].replace(/^pub\s+fn\s+/, '').replace(/\{\s*$/, '')) !== normalizeSignature(expected)) {
-    throw new Error(`Rust handler ${path.relative(process.cwd(), filePath)} does not match the TypeScript Spec. Update its signature before regenerating.`);
+    // <project>/rust/src/api/<method>.rs, whatever directory the command runs in.
+    const projectRoot = path.resolve(filePath, '..', '..', '..', '..');
+    throw new Error(`Rust handler ${path.relative(projectRoot, filePath)} does not match the TypeScript Spec. Update its signature before regenerating:\n  ${expectedSignature}`);
   }
 }
 
@@ -162,9 +164,10 @@ export function validateExistingHandler(filePath: string, method: MethodInfo): v
  * crate itself lives; it defaults to `<root>/rust` (library mode) but app-local mode points it
  * outside `root` (e.g. the app's own root), so every generated reference to it (the C++ header
  * include, the web wrapper's wasm-pkg import) is computed as a relative path instead of assumed.
+ * `webImport` replaces that wasm-pkg import, for libraries that export it in `package.json`.
  * Returns a map of absolute file path to new contents; the caller is responsible for writing them.
  */
-export function renderProjectBindings(root: string, moduleName: string, methods: MethodInfo[], initialize: boolean, crateName: string, rustRoot: string = path.join(root, 'rust')): Map<string, string> {
+export function renderProjectBindings(root: string, moduleName: string, methods: MethodInfo[], initialize: boolean, crateName: string, rustRoot: string = path.join(root, 'rust'), webImport?: string): Map<string, string> {
   const headerPath = path.join(root, 'cpp', `${moduleName}Impl.h`);
   const sourcePath = path.join(root, 'cpp', `${moduleName}Impl.cpp`);
   const header = fs.readFileSync(headerPath, 'utf8');
@@ -172,7 +175,7 @@ export function renderProjectBindings(root: string, moduleName: string, methods:
   if (initialize && !hasDefaultMultiplyBody(source, moduleName)) {
     throw new Error('The C++ multiply demo was customized; move its logic into Rust before running init. No files were changed.');
   }
-  const cpp = renderCppMethods(methods, moduleName);
+  const cpp = renderCppMethods(methods, moduleName, crateName);
   const generatedIncludes = cpp.source.match(/^#include .+$/gm) || [];
   const cppSource = cpp.source.replace(/^#include .+\n/gm, '');
   const headerTemplateMethod = 'double multiply(jsi::Runtime& rt, double a, double b);';
@@ -196,7 +199,8 @@ export function renderProjectBindings(root: string, moduleName: string, methods:
   const updates = new Map<string, string>([
     [headerPath, updatedHeader],
     [sourcePath, updatedSource],
-    [path.join(rustDirectory, 'lib.rs'), renderRustExports(methods)],
+    [path.join(rustDirectory, 'lib.rs'), renderRustExports(methods, crateName)],
+    [path.join(rustDirectory, 'ffi.rs'), renderRustFfiModule(crateName)],
     [path.join(rustDirectory, 'api', 'mod.rs'), moduleList],
     [path.join(rustDirectory, 'wasm.rs'), renderRustWasmModule(methods)],
   ]);
@@ -208,7 +212,7 @@ export function renderProjectBindings(root: string, moduleName: string, methods:
 
   const wasmPkgTarget = resolveOutsideReference(root, path.join(rustRoot, 'build', 'web', 'pkg'), 'rust-build-web-pkg');
   const wasmPkgPath = toPosixRelative(path.join(root, 'src'), wasmPkgTarget);
-  const wrappers = renderWrappers(methods, moduleName, crateName, wasmPkgPath);
+  const wrappers = renderWrappers(methods, moduleName, crateName, wasmPkgPath, webImport);
   const generatedModulePath = path.join(root, 'src', 'rust-generated');
   updates.set(`${generatedModulePath}.tsx`, wrappers.web);
   updates.set(`${generatedModulePath}.native.tsx`, wrappers.native);
@@ -216,7 +220,7 @@ export function renderProjectBindings(root: string, moduleName: string, methods:
   let index = fs.readFileSync(indexPath, 'utf8');
   for (const method of methods) {
     const oldExport = new RegExp(`^export\\s*\\{\\s*${method.name}\\s*\\}\\s*from\\s*['"]\\./${method.name}['"];?\\s*$`, 'm');
-    index = index.replace(oldExport, '');
+    index = index.replace(oldExport, '').trimStart();
   }
   if (!index.includes("export * from './rust-generated';")) {
     index = `${index.trimEnd()}\nexport * from './rust-generated';\n`;

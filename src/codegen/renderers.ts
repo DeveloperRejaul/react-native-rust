@@ -1,7 +1,38 @@
+import { createHash } from 'node:crypto';
 import { MethodInfo } from './types';
 
-/** Emits the hand-authored Rust FFI runtime shared by every generated crate. */
-export function renderRustFfiModule(): string {
+/**
+ * Names the native C ABI symbols one crate exports. Every name carries the crate name because
+ * all Rust-backed libraries in an app are statically linked into one binary, where two libraries
+ * that both exported a plain `rnrs_multiply` would clash.
+ */
+export function nativeSymbols(crateName: string): { method: (method: MethodInfo) => string; bufferFree: string; libraryInfo: string } {
+  const crate = crateName.replace(/[^a-zA-Z0-9_]/g, '_');
+  return {
+    method: (method) => `rnrs_${crate}_${method.rustName}`,
+    bufferFree: `rnrs_buffer_free_${crate}`,
+    libraryInfo: `rnrs_library_info_${crate}`,
+  };
+}
+
+/**
+ * Fingerprints the native ABI (method names, parameter types, return types) as a 64-bit hex
+ * literal. Compiled into both the Rust library and the C++ glue so hot reload never calls into a
+ * library whose signatures differ from the ones the running app was compiled against.
+ */
+export function abiFingerprint(methods: MethodInfo[]): string {
+  const shape = methods.map((method) => [
+    method.rustName,
+    method.params.map((param) => (param.kind === 'callback' ? param.params.map((item) => item.rust) : param.rust)),
+    method.returnType.rust,
+    Boolean(method.returnType.promise),
+  ]);
+  // The leading version covers the shared structs; bump it if their layout ever changes.
+  return `0x${createHash('sha256').update(JSON.stringify([1, shape])).digest('hex').slice(0, 16)}`;
+}
+
+/** Emits the Rust FFI runtime, with exported symbols named for `crateName`. */
+export function renderRustFfiModule(crateName: string): string {
   return `use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::ffi::c_void;
@@ -28,6 +59,14 @@ pub struct RustBuffer {
 pub struct RustCallback {
     pub context: *mut c_void,
     pub invoke: unsafe extern "C" fn(*mut c_void, RustSlice),
+}
+
+/// Identifies a compiled library so debug builds can hot-reload it safely.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RustLibraryInfo {
+    pub abi: u64,
+    pub build_time: u64,
 }
 
 pub unsafe fn decode_json<T: DeserializeOwned>(value: RustSlice) -> Result<T, String> {
@@ -70,7 +109,7 @@ pub fn catch_json<T: Serialize>(call: impl FnOnce() -> Result<T, String>) -> Rus
 }
 
 #[no_mangle]
-pub extern "C" fn rnrs_buffer_free(buffer: RustBuffer) {
+pub extern "C" fn ${nativeSymbols(crateName).bufferFree}(buffer: RustBuffer) {
     if !buffer.data.is_null() {
         unsafe {
             drop(Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity));
@@ -81,20 +120,30 @@ pub extern "C" fn rnrs_buffer_free(buffer: RustBuffer) {
 }
 
 /** Emits the crate's `lib.rs`: the `#[no_mangle]` C ABI entry point for every Spec method. */
-export function renderRustExports(methods: MethodInfo[]): string {
+export function renderRustExports(methods: MethodInfo[], crateName: string): string {
+  const symbols = nativeSymbols(crateName);
   const lines = [
     'mod api;',
     'mod ffi;',
     '#[cfg(target_arch = "wasm32")]',
     'mod wasm;',
-    'pub use ffi::{rnrs_buffer_free, RustBuffer, RustCallback, RustSlice};',
+    `pub use ffi::{${symbols.bufferFree}, RustBuffer, RustCallback, RustLibraryInfo, RustSlice};`,
+    '',
+    '#[no_mangle]',
+    `pub extern "C" fn ${symbols.libraryInfo}() -> ffi::RustLibraryInfo {`,
+    '    ffi::RustLibraryInfo {',
+    `        abi: ${abiFingerprint(methods)},`,
+    '        // Set by react-native-rust build/watch; zero when Cargo is run directly.',
+    '        build_time: option_env!("RNRS_BUILD_TIME").and_then(|time| time.parse().ok()).unwrap_or(0),',
+    '    }',
+    '}',
     '',
   ];
   for (const method of methods) {
     const abiParams = method.params.map((param) => `${param.name}: ffi::${param.kind === 'callback' ? 'RustCallback' : 'RustSlice'}`).join(', ');
     lines.push('#[cfg(not(target_arch = "wasm32"))]');
     lines.push('#[no_mangle]');
-    lines.push(`pub extern "C" fn ${method.symbol}(${abiParams}) -> ffi::RustBuffer {`);
+    lines.push(`pub extern "C" fn ${symbols.method(method)}(${abiParams}) -> ffi::RustBuffer {`);
     lines.push('    ffi::catch_json(|| {');
 
     for (const param of method.params) {
@@ -104,7 +153,7 @@ export function renderRustExports(methods: MethodInfo[]): string {
       }
       const callbackParams = param.params.map((callbackParam) => `${callbackParam.name}: ${callbackParam.rust}`).join(', ');
       const callbackValues = param.params.map((callbackParam) => callbackParam.name).join(', ');
-      const payload = callbackValues.length === 0 ? 'Vec::<u8>::new()' : `serde_json::to_vec(&(${callbackValues}${param.params.length === 1 ? ',' : ''})).unwrap_or_default()`;
+      const payload = callbackValues.length === 0 ? 'b"[]".to_vec()' : `serde_json::to_vec(&(${callbackValues}${param.params.length === 1 ? ',' : ''})).unwrap_or_default()`;
       lines.push(`        let mut ${param.name}_callback = |${callbackParams}| {`);
       lines.push(`            let payload = ${payload};`);
       lines.push(`            let slice = ffi::RustSlice { data: payload.as_ptr(), len: payload.len() };`);
@@ -206,16 +255,140 @@ export function renderRustWasmModule(methods: MethodInfo[]): string {
   return lines.join('\n');
 }
 
-/** Emits the hand-authored C++ helpers (JSON bridging, callback dispatch, Promise plumbing) shared by every generated module. */
-export function renderCppHelpers(): string {
-  return `#include <exception>
+/**
+ * Emits the table of Rust functions the C++ glue calls through, and `rnrsApi()`, which returns the
+ * table to use. Normally that is the statically linked library. In debug builds on Android and the
+ * iOS simulator, `rnrsApi()` also picks up libraries that `react-native-rust watch` copies into
+ * the app's private storage. Replaced libraries are never unloaded: a Promise may still be using
+ * one on another thread.
+ *
+ * `renderProjectBindings` hoists every line starting with `#include` above the namespace; the
+ * indented macro-only TargetConditionals include must stay inside its `#if`.
+ */
+function renderCppApi(methods: MethodInfo[], crateName: string): string {
+  const symbols = nativeSymbols(crateName);
+  const crate = crateName.replace(/[^a-zA-Z0-9_]/g, '_');
+  const load = methods.map((method) => [
+    `  next->${method.name} = reinterpret_cast<decltype(next->${method.name})>(dlsym(library, "${symbols.method(method)}"));`,
+    `  if (!next->${method.name}) return nullptr;`,
+  ].join('\n')).join('\n');
+  return `#include <cstdint>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <exception>
+#include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <syslog.h>
 #include <thread>
 #include <vector>
 
-struct RustBufferOwner {
+#if !defined(NDEBUG)
+  #if defined(__APPLE__)
+    #include <TargetConditionals.h>
+  #endif
+  #if defined(__ANDROID__) || (defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR)
+    #define RNRS_HOT_RELOAD 1
+  #endif
+#endif
+
+// Internal linkage: several Rust-backed libraries can be linked into the same app.
+namespace {
+
+struct RustApi {
+${methods.map((method) => `  decltype(&${symbols.method(method)}) ${method.name};`).join('\n')}
+  decltype(&${symbols.bufferFree}) rnrsFreeBuffer;
+};
+
+const RustApi rnrsLinkedApi{
+${methods.map((method) => `  &${symbols.method(method)},`).join('\n')}
+  &${symbols.bufferFree},
+};
+
+#if defined(RNRS_HOT_RELOAD)
+constexpr uint64_t rnrsAbi = ${abiFingerprint(methods)}ULL;
+
+// Creates this library's hot reload directory and describes the running app to the watcher.
+std::string rnrsAnnounceApp() {
+#if defined(__ANDROID__)
+  std::string process;
+  std::ifstream commandLine("/proc/self/cmdline");
+  std::getline(commandLine, process, '\\0');
+  std::string directory = "/data/data/" + process.substr(0, process.find(':')) + "/files";
+#else
+  const char* home = std::getenv("HOME");
+  if (!home) return "";
+  std::string directory = std::string(home) + "/Library/Caches";
+#endif
+  for (const char* part : {"", "/react-native-rust", "/${crate}"}) {
+    directory += part;
+    mkdir(directory.c_str(), 0700);
+  }
+#if defined(__ANDROID__) && defined(__aarch64__)
+  const char* target = "aarch64-linux-android";
+#elif defined(__ANDROID__) && defined(__arm__)
+  const char* target = "armv7-linux-androideabi";
+#elif defined(__ANDROID__) && defined(__x86_64__)
+  const char* target = "x86_64-linux-android";
+#elif defined(__ANDROID__)
+  const char* target = "i686-linux-android";
+#elif defined(__aarch64__)
+  const char* target = "aarch64-apple-ios-sim";
+#else
+  const char* target = "x86_64-apple-ios";
+#endif
+  std::ofstream(directory + "/app", std::ios::trunc)
+      << target << "\\n${abiFingerprint(methods)}\\n" << __FILE__ << "\\n";
+  return directory;
+}
+
+const RustApi* rnrsLoadApi(const std::string& path, uint64_t& activeBuild) {
+  void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!library) {
+    syslog(LOG_ERR, "[Rust] Hot reload failed: %s", dlerror());
+    return nullptr;
+  }
+  auto info = reinterpret_cast<decltype(&${symbols.libraryInfo})>(dlsym(library, "${symbols.libraryInfo}"));
+  // Skip a library with other signatures, or one older than the code already in use.
+  if (!info || info().abi != rnrsAbi || info().build_time <= activeBuild) return nullptr;
+  auto next = std::make_unique<RustApi>();
+${load}
+  next->rnrsFreeBuffer = reinterpret_cast<decltype(next->rnrsFreeBuffer)>(dlsym(library, "${symbols.bufferFree}"));
+  if (!next->rnrsFreeBuffer) return nullptr;
+  activeBuild = info().build_time;
+  return next.release();
+}
+
+const RustApi& rnrsApi() {
+  static std::mutex mutex;
+  std::lock_guard<std::mutex> lock(mutex);
+  static const std::string directory = rnrsAnnounceApp();
+  static const RustApi* active = &rnrsLinkedApi;
+  static uint64_t activeBuild = ${symbols.libraryInfo}().build_time;
+  static std::string lastName;
+  std::string name;
+  std::ifstream current(directory + "/current");
+  if (current >> name && name != lastName) {
+    lastName = name;
+    if (auto next = rnrsLoadApi(directory + "/" + name, activeBuild)) active = next;
+  }
+  return *active;
+}
+#else
+const RustApi& rnrsApi() { return rnrsLinkedApi; }
+#endif
+
+`;
+}
+
+/** Emits the hand-authored C++ helpers (JSON bridging, callback dispatch, Promise plumbing) shared by every generated module. */
+export function renderCppHelpers(): string {
+  return `struct RustBufferOwner {
   RustBuffer value;
-  ~RustBufferOwner() { rnrs_buffer_free(value); }
+  void (*free)(RustBuffer);
+  ~RustBufferOwner() { free(value); }
 };
 
 static std::string rnrsStringify(jsi::Runtime& runtime, const jsi::Value& value) {
@@ -233,8 +406,8 @@ static jsi::Value rnrsParseJson(jsi::Runtime& runtime, const uint8_t* data, size
   return parse.call(runtime, std::move(text));
 }
 
-static jsi::Value rnrsFromRust(jsi::Runtime& runtime, RustBuffer buffer) {
-  RustBufferOwner owner{buffer};
+static jsi::Value rnrsFromRust(jsi::Runtime& runtime, const RustApi& api, RustBuffer buffer) {
+  RustBufferOwner owner{buffer, api.rnrsFreeBuffer};
   if (buffer.is_error) {
     std::string message(reinterpret_cast<const char*>(buffer.data), buffer.len);
     throw jsi::JSError(runtime, message);
@@ -248,7 +421,7 @@ struct RustCallbackContext {
   std::exception_ptr exception;
 };
 
-extern "C" void rnrsDispatchCallback(void* context, RustSlice payload) noexcept {
+static void rnrsDispatchCallback(void* context, RustSlice payload) noexcept {
   auto* callback = static_cast<RustCallbackContext*>(context);
   try {
     auto value = rnrsParseJson(*callback->runtime, payload.data, payload.len);
@@ -268,13 +441,14 @@ template <typename Work>
 static jsi::Value rnrsMakePromise(
     jsi::Runtime& runtime,
     std::shared_ptr<CallInvoker> jsInvoker,
+    const RustApi& api,
     Work work) {
   auto promiseConstructor = runtime.global().getPropertyAsFunction(runtime, "Promise");
   auto executor = jsi::Function::createFromHostFunction(
       runtime,
       jsi::PropNameID::forAscii(runtime, "reactNativeRustExecutor"),
       2,
-      [jsInvoker = std::move(jsInvoker), work = std::move(work)](
+      [jsInvoker = std::move(jsInvoker), &api, work = std::move(work)](
           jsi::Runtime& executorRuntime,
           const jsi::Value&,
           const jsi::Value* arguments,
@@ -284,22 +458,24 @@ static jsi::Value rnrsMakePromise(
         auto reject = std::make_shared<jsi::Function>(arguments[1].asObject(executorRuntime).asFunction(executorRuntime));
         std::thread([
             jsInvoker,
+            &api,
             work = std::move(work),
             resolve,
             reject]() mutable {
           RustBuffer result = work();
           jsInvoker->invokeAsync([
               result,
+              &api,
               resolve,
               reject](jsi::Runtime& callbackRuntime) mutable {
             if (result.is_error) {
               std::string message(reinterpret_cast<const char*>(result.data), result.len);
-              rnrs_buffer_free(result);
+              api.rnrsFreeBuffer(result);
               reject->call(callbackRuntime, jsi::String::createFromUtf8(callbackRuntime, message));
               return;
             }
             try {
-              auto value = rnrsFromRust(callbackRuntime, result);
+              auto value = rnrsFromRust(callbackRuntime, api, result);
               resolve->call(callbackRuntime, std::move(value));
             } catch (...) {
               reject->call(callbackRuntime, jsi::String::createFromUtf8(callbackRuntime, "Could not decode Rust Promise result"));
@@ -309,11 +485,13 @@ static jsi::Value rnrsMakePromise(
         return jsi::Value::undefined();
       });
   return promiseConstructor.callAsConstructor(runtime, std::move(executor));
-}`;
+}
+
+} // namespace`;
 }
 
 /** Emits the generated C++ TurboModule method declarations and definitions for every Spec method. */
-export function renderCppMethods(methods: MethodInfo[], moduleName: string): { header: string; source: string } {
+export function renderCppMethods(methods: MethodInfo[], moduleName: string, crateName: string): { header: string; source: string } {
   const cppArgName = (index: number) => `rnrsArg${index}`;
   const cppType = (method: MethodInfo) => method.returnType.promise ? 'jsi::Value' : method.returnType.cpp;
   const declarations = methods.map((method) => {
@@ -326,7 +504,8 @@ export function renderCppMethods(methods: MethodInfo[], moduleName: string): { h
     const signature = `${cppType(method)} ${moduleName}Impl::${method.name}(\n  jsi::Runtime& rnrsRuntime${params.length ? `,\n  ${params.join(',\n  ')}` : ''}\n)`;
     const jsonArgs: { json: string; slice: string }[] = [];
     const callbackArgs: { name: string; context: string; bridge: string }[] = [];
-    const setup: string[] = [];
+    // Resolved once per call, so a call and the buffers it returns stay with one library.
+    const setup: string[] = ['  const RustApi& rnrsRust = rnrsApi();'];
     method.params.forEach((param, index) => {
       const name = cppArgName(index);
       if (param.kind === 'callback') {
@@ -356,13 +535,13 @@ export function renderCppMethods(methods: MethodInfo[], moduleName: string): { h
           workerLines.push(`    RustSlice rnrsSlice${index}{reinterpret_cast<const uint8_t*>(${json}.data()), ${json}.size()};`);
         }
       });
-      workerLines.push(`    return ${method.symbol}(${ffiArgs.join(', ')});`);
-      return [signature + ' {', ...setup, `  return rnrsMakePromise(rnrsRuntime, jsInvoker_, [${captures.join(', ')}]() mutable {`, ...workerLines, '  });', '}'].join('\n');
+      workerLines.push(`    return rnrsRust.${method.name}(${ffiArgs.join(', ')});`);
+      return [signature + ' {', ...setup, `  return rnrsMakePromise(rnrsRuntime, jsInvoker_, rnrsRust, [${['&rnrsRust', ...captures].join(', ')}]() mutable {`, ...workerLines, '  });', '}'].join('\n');
     }
 
-    const call = `auto rnrsResult = ${method.symbol}(${ffiArgs.join(', ')});`;
-    const callbackErrorChecks = callbackArgs.map(({ context }) => `  if (${context}.exception) { rnrs_buffer_free(rnrsResult); std::rethrow_exception(${context}.exception); }`);
-    const decoded = 'auto rnrsValue = rnrsFromRust(rnrsRuntime, rnrsResult);';
+    const call = `auto rnrsResult = rnrsRust.${method.name}(${ffiArgs.join(', ')});`;
+    const callbackErrorChecks = callbackArgs.map(({ context }) => `  if (${context}.exception) { rnrsRust.rnrsFreeBuffer(rnrsResult); std::rethrow_exception(${context}.exception); }`);
+    const decoded = 'auto rnrsValue = rnrsFromRust(rnrsRuntime, rnrsRust, rnrsResult);';
     let resultLine: string;
     switch (method.returnType.kind) {
     case 'void': resultLine = '  (void)rnrsValue;\n  return;'; break;
@@ -379,7 +558,7 @@ export function renderCppMethods(methods: MethodInfo[], moduleName: string): { h
   });
   return {
     header: declarations.join('\n'),
-    source: `${renderCppHelpers()}\n\n${definitions.join('\n\n')}`,
+    source: `${renderCppApi(methods, crateName)}${renderCppHelpers()}\n\n${definitions.join('\n\n')}`,
   };
 }
 
@@ -390,7 +569,7 @@ export function renderCppMethods(methods: MethodInfo[], moduleName: string): { h
  * output from `rust/build/web/pkg/` and must be initialized once via `initRustWeb()` before use,
  * since loading a `.wasm` file is asynchronous even though the generated calls are not.
  */
-export function renderWrappers(methods: MethodInfo[], moduleName: string, crateName: string, wasmPkgPath: string = '../rust/build/web/pkg'): { native: string; web: string } {
+export function renderWrappers(methods: MethodInfo[], moduleName: string, crateName: string, wasmPkgPath: string = '../rust/build/web/pkg', webImport: string = `${wasmPkgPath}/${crateName}.js`): { native: string; web: string } {
   const nativeLines = [
     `import ${moduleName} from './Native${moduleName}';`,
     '',
@@ -401,7 +580,8 @@ export function renderWrappers(methods: MethodInfo[], moduleName: string, crateN
     '',
   ];
   const webLines = [
-    `import wasmInit, * as rnrsWasm from '${wasmPkgPath}/${crateName}.js';`,
+    '// @ts-ignore -- `rust:build:web` creates this module; apps without a web build do not have it.',
+    `import wasmInit, * as rnrsWasm from '${webImport}';`,
     '',
     'let rnrsWasmReady = false;',
     'let rnrsWasmInit: Promise<void> | null = null;',
@@ -411,7 +591,7 @@ export function renderWrappers(methods: MethodInfo[], moduleName: string, crateN
     '  if (!rnrsWasmInit) {',
     '    rnrsWasmInit = wasmInit(wasmUrl).then(() => { rnrsWasmReady = true; });',
     '  }',
-    '  return rnrsWasmInit;',
+    '  return rnrsWasmInit as Promise<void>;',
     '}',
     '',
     'function rnrsRequireWasm(): void {',
@@ -428,6 +608,10 @@ export function renderWrappers(methods: MethodInfo[], moduleName: string, crateN
     nativeLines.unshift(codegenTypesDeclaration);
     webLines.unshift(codegenTypesDeclaration, '');
   }
+  // The project's formatting rules do not apply to generated code.
+  const banner = ['/* eslint-disable prettier/prettier */', '// Generated by react-native-rust. Do not edit.'];
+  nativeLines.unshift(...banner);
+  webLines.unshift(...banner);
   for (const method of methods) {
     const tsParams = method.params.map((param) => `${param.name}: ${param.typescript}`).join(', ');
     const args = method.params.map((param) => param.name).join(', ');

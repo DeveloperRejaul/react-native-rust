@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
+import {
+  Pressable,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import {
   annotateObject,
   calculateAsync,
@@ -19,7 +26,12 @@ export default function App() {
 
   const runExamples = useCallback(async () => {
     await initRustWeb();
-    const profile = { name: 'Ada Lovelace', score: 92, active: true, role: 'engineer' };
+    const profile = {
+      name: 'Ada Lovelace',
+      score: 92,
+      active: true,
+      role: 'engineer',
+    };
     setResults({
       multiply: String(multiply(3, 7)),
       subtract: String(subtract(10, 4)),
@@ -37,7 +49,9 @@ export default function App() {
     setPromiseResult('Running');
     calculateAsync(21)
       .then((value) => setPromiseResult(String(value)))
-      .catch((error: unknown) => setPromiseResult(error instanceof Error ? error.message : String(error)));
+      .catch((error: unknown) =>
+        setPromiseResult(error instanceof Error ? error.message : String(error))
+      );
   }, []);
 
   useEffect(() => {
@@ -45,14 +59,42 @@ export default function App() {
   }, [runExamples]);
 
   const rows = [
-    { label: 'NUMBER', call: 'multiply(3, 7)', result: results.multiply ?? 'Waiting' },
-    { label: 'NUMBER', call: 'subtract(10, 4)', result: results.subtract ?? 'Waiting' },
-    { label: 'BOOLEAN', call: 'isPositive(-4)', result: results.boolean ?? 'Waiting' },
-    { label: 'STRING', call: "greet('Ada')", result: results.string ?? 'Waiting' },
-    { label: 'ARRAY', call: 'scaleValues([1, 2, 3])', result: results.array ?? 'Waiting' },
-    { label: 'OBJECT', call: 'annotateObject(profile)', result: results.object ?? 'Waiting' },
+    {
+      label: 'NUMBER',
+      call: 'multiply(3, 7)',
+      result: results.multiply ?? 'Waiting',
+    },
+    {
+      label: 'NUMBER',
+      call: 'subtract(10, 4)',
+      result: results.subtract ?? 'Waiting',
+    },
+    {
+      label: 'BOOLEAN',
+      call: 'isPositive(-4)',
+      result: results.boolean ?? 'Waiting',
+    },
+    {
+      label: 'STRING',
+      call: "greet('Ada')",
+      result: results.string ?? 'Waiting',
+    },
+    {
+      label: 'ARRAY',
+      call: 'scaleValues([1, 2, 3])',
+      result: results.array ?? 'Waiting',
+    },
+    {
+      label: 'OBJECT',
+      call: 'annotateObject(profile)',
+      result: results.object ?? 'Waiting',
+    },
     { label: 'PROMISE', call: 'calculateAsync(21)', result: promiseResult },
-    { label: 'CALLBACK', call: 'inspectWithCallback(profile, fn)', result: callbackResult },
+    {
+      label: 'CALLBACK',
+      call: 'inspectWithCallback(profile, fn)',
+      result: callbackResult,
+    },
   ];
 
   return (
@@ -61,8 +103,14 @@ export default function App() {
       <View style={styles.header}>
         <Text style={styles.kicker}>NATIVE TYPE SHOWCASE</Text>
         <Text style={styles.title}>Rust + React Native</Text>
-        <Text style={styles.subtitle}>Live calls across the TurboModule boundary</Text>
-        <Pressable accessibilityRole="button" onPress={runExamples} style={styles.button}>
+        <Text style={styles.subtitle}>
+          Live calls across the TurboModule boundary
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={runExamples}
+          style={styles.button}
+        >
           <Text style={styles.buttonText}>Run examples</Text>
         </Pressable>
       </View>
@@ -72,14 +120,20 @@ export default function App() {
           <View key={`${row.label}-${row.call}`} style={styles.row}>
             <View style={styles.rowTop}>
               <Text style={styles.type}>{row.label}</Text>
-              <Text style={styles.index}>{String(index + 1).padStart(2, '0')}</Text>
+              <Text style={styles.index}>
+                {String(index + 1).padStart(2, '0')}
+              </Text>
             </View>
             <Text style={styles.call}>{row.call}</Text>
-            <Text selectable style={styles.result}>{row.result}</Text>
+            <Text selectable style={styles.result}>
+              {row.result}
+            </Text>
           </View>
         ))}
       </View>
-      <Text style={styles.footer}>Rust handlers · generated C++ bindings · native results</Text>
+      <Text style={styles.footer}>
+        Rust handlers · generated C++ bindings · native results
+      </Text>
     </ScrollView>
   );
 }

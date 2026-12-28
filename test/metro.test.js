@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { afterEach, test } = require('node:test');
 const { findRustDir, withRust, stopRustWatcher } = require('../dist/metro.js');
 
@@ -128,4 +128,24 @@ test('withRust starts the watch command on enhanceMiddleware, and it actually re
     process.env.PATH = previousPath;
     await stopRustWatcher();
   }
+});
+
+test('one Ctrl+C stops Metro and the watcher', async () => {
+  const library = createInitializedLibrary();
+  const script = `const { withRust } = require(${JSON.stringify(path.resolve(__dirname, '../dist/metro.js'))});
+withRust({ projectRoot: ${JSON.stringify(library)} }).server.enhanceMiddleware(null, null);
+setInterval(() => {}, 1000);`;
+  const child = spawn(process.execPath, ['-e', script], { cwd: library });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  const exited = new Promise((resolve) => { child.on('exit', (code, signal) => resolve(signal)); });
+  const start = Date.now();
+  while (!output.includes('[Rust] Watching') && Date.now() - start < 8000) {
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+  child.kill('SIGINT');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+  assert.equal(await exited, 'SIGINT');
+  clearTimeout(timer);
 });

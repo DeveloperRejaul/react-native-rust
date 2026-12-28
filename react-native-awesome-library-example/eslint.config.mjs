@@ -24,6 +24,14 @@ export default defineConfig([
     },
   },
   {
-    ignores: ['node_modules/', 'lib/'],
+    ignores: [
+      'node_modules/',
+      'lib/',
+      'rust/build/',
+      'rust/target/',
+      'example/dist/',
+      'example/ios/Pods/',
+      '**/android/**/build/',
+    ],
   },
 ]);

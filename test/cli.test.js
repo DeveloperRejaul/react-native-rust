@@ -14,6 +14,7 @@ function createLibrary({ cppModule = true, scripts = {} } = {}) {
   temporaryDirectories.push(directory);
   fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({
     name: 'react-native-rust-demo',
+    exports: { '.': './lib/module/index.js' },
     peerDependencies: { 'react-native': '>=0.76' },
     codegenConfig: { name: 'RustDemoSpec', type: 'modules', jsSrcsDir: 'src' },
     scripts,
@@ -179,7 +180,7 @@ test('init scaffolds Rust handlers from methods in the TurboModule Spec', () => 
   const cargoToml = fs.readFileSync(path.join(directory, 'rust/Cargo.toml'), 'utf8');
   assert.match(cargoToml, /crate-type = \["staticlib", "cdylib"\]/);
   assert.match(cargoToml, /wasm-bindgen = "0\.2"/);
-  assert.match(fs.readFileSync(path.join(directory, 'rust/src/lib.rs'), 'utf8'), /rnrs_multiply/);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/src/lib.rs'), 'utf8'), /rnrs_react_native_rust_demo_multiply/);
   assert.match(fs.readFileSync(path.join(directory, 'rust/src/lib.rs'), 'utf8'), /#\[cfg\(target_arch = "wasm32"\)\]\nmod wasm;/);
   assert.match(fs.readFileSync(path.join(directory, 'rust/src/wasm.rs'), 'utf8'), /#\[wasm_bindgen\]\npub fn rnrs_multiply/);
   const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
@@ -191,10 +192,10 @@ test('init scaffolds Rust handlers from methods in the TurboModule Spec', () => 
   assert.ok(manifest.files.includes('rust/'));
   assert.match(fs.readFileSync(path.join(directory, 'rust/Cargo.toml'), 'utf8'), /serde_json = "1"/);
   assert.match(fs.readFileSync(path.join(directory, 'rust/src/ffi.rs'), 'utf8'), /pub struct RustBuffer/);
-  assert.match(fs.readFileSync(path.join(directory, 'rust/src/ffi.rs'), 'utf8'), /rnrs_buffer_free/);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/src/ffi.rs'), 'utf8'), /rnrs_buffer_free_react_native_rust_demo/);
   assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/multiply.rs'), 'utf8'), /pub fn multiply\(a: f64, b: f64\) -> f64/);
   assert.match(fs.readFileSync(path.join(directory, 'cpp/RustDemoImpl.h'), 'utf8'), /rust\/include\/rust_api\.h/);
-  assert.match(fs.readFileSync(path.join(directory, 'cpp/RustDemoImpl.cpp'), 'utf8'), /rnrs_multiply\(rnrsSlice0, rnrsSlice1\)/);
+  assert.match(fs.readFileSync(path.join(directory, 'cpp/RustDemoImpl.cpp'), 'utf8'), /rnrsRust\.multiply\(rnrsSlice0, rnrsSlice1\)/);
   assert.match(fs.readFileSync(path.join(directory, 'src/NativeRustDemo.ts'), 'utf8'), /multiply\(a: number, b: number\): number/);
   assert.match(fs.readFileSync(path.join(directory, 'src/index.tsx'), 'utf8'), /export \* from '\.\/rust-generated'/);
   assert.match(fs.readFileSync(path.join(directory, 'src/rust-generated.native.tsx'), 'utf8'), /RustDemo\.multiply\(a, b\)/);
@@ -206,51 +207,155 @@ test('init scaffolds Rust handlers from methods in the TurboModule Spec', () => 
   assert.match(fs.readFileSync(path.join(directory, '.gitignore'), 'utf8'), /rust\/build\//);
 });
 
-test('init --app creates an app-local Rust TurboModule and app commands regenerate it', () => {
+test('init --app keeps everything editable in rust/ and generates the rest', () => {
   const directory = createReactNativeApp();
+  fs.writeFileSync(path.join(directory, 'metro.config.js'), [
+    "const { getDefaultConfig, mergeConfig } = require('@react-native/metro-config');",
+    'const config = {};',
+    'module.exports = mergeConfig(getDefaultConfig(__dirname), config);',
+    '',
+  ].join('\n'));
   const result = runCli(directory, 'init', '--app');
   assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /ACTION NEEDED/);
 
-  const moduleRoot = path.join(directory, '.rust-native');
+  assert.equal(fs.existsSync(path.join(directory, '.rust-native')), false);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/index.ts'), 'utf8'), /export interface RustApi \{\n  multiply/);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/multiply.rs'), 'utf8'), /pub fn multiply\(a: f64, b: f64\)/);
   const appManifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
-  const moduleManifest = JSON.parse(fs.readFileSync(path.join(moduleRoot, 'package.json'), 'utf8'));
-  assert.equal(appManifest.dependencies['rust-app-native-module'], 'file:./.rust-native');
+  assert.deepEqual(Object.keys(appManifest.dependencies), ['react-native']);
   assert.equal(appManifest.scripts['rust:build:android'], 'react-native-rust build android');
   assert.equal(appManifest.scripts['rust:test'], 'cargo test --manifest-path rust/Cargo.toml');
-  assert.equal(moduleManifest.codegenConfig.name, 'RustAppSpec');
-  assert.equal(moduleManifest.reactNativeRust.rustDir, '../rust');
-  // The Rust crate itself lives at the app's own root, not inside the generated module package.
-  assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/multiply.rs'), 'utf8'), /pub fn multiply\(a: f64, b: f64\)/);
-  assert.equal(fs.existsSync(path.join(moduleRoot, 'rust')), false);
-  // References to the (outside-root) Rust crate go through a real symlink at this package's own
-  // root, not a lexical `../../` path, so they still resolve once this package is reached via an
-  // npm `file:` symlink in node_modules (see resolveOutsideReference's doc comment for why).
-  assert.match(fs.readFileSync(path.join(moduleRoot, 'cpp/RustAppImpl.h'), 'utf8'), /#include "\.\.\/rust-include\/rust_api\.h"/);
-  assert.match(fs.readFileSync(path.join(moduleRoot, 'cpp/RustAppImpl.cpp'), 'utf8'), /rnrs_multiply/);
-  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-include')), '../rust/include');
-  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-build-android')), '../rust/build/android');
-  const androidCmake = fs.readFileSync(path.join(moduleRoot, 'android/CMakeLists.txt'), 'utf8');
-  assert.match(androidCmake, /CXX_STANDARD 20/);
-  assert.match(androidCmake, /react_codegen_RustAppSpec/);
-  assert.match(androidCmake, /\.\.\/rust-build-android/);
-  // Unlike the CMake reference, CocoaPods silently drops `vendored_frameworks` when it's reached
-  // through a symlink, so this names a plain subdirectory instead — `build ios` populates it with
-  // a real copy of the built xcframework rather than `init` symlinking to it.
-  const podspec = fs.readFileSync(path.join(moduleRoot, 'RustApp.podspec'), 'utf8');
-  assert.match(podspec, /s\.vendored_frameworks = "rust-build-ios\/RustAppRust\.xcframework"/);
-  assert.equal(fs.existsSync(path.join(moduleRoot, 'rust-build-ios')), false);
-  assert.equal(fs.existsSync(path.join(moduleRoot, 'android/generated/jni/CMakeLists.txt')), true);
-  assert.equal(fs.existsSync(path.join(moduleRoot, 'ios/generated/ReactCodegen/RustAppSpecJSI.h')), true);
-  assert.equal(fs.existsSync(path.join(moduleRoot, 'codegen-ran')), true);
-  const rootGitignore = fs.readFileSync(path.join(directory, '.gitignore'), 'utf8');
-  assert.match(rootGitignore, /rust\/target\//);
-  assert.match(rootGitignore, /rust\/build\//);
+  assert.match(fs.readFileSync(path.join(directory, 'metro.config.js'), 'utf8'), /module\.exports = withRust\(mergeConfig\(getDefaultConfig\(__dirname\), config\)\);/);
 
-  const regenerate = runCli(directory, 'generate');
-  assert.equal(regenerate.status, 0, regenerate.stderr);
+  const moduleRoot = path.join(directory, 'rust/build/native');
+  const linked = require(path.join(directory, 'react-native.config.js')).dependencies['rust-app-native-module'];
+  assert.equal(fs.realpathSync(linked.root), fs.realpathSync(moduleRoot));
+  const moduleManifest = JSON.parse(fs.readFileSync(path.join(moduleRoot, 'package.json'), 'utf8'));
+  assert.equal(moduleManifest.codegenConfig.name, 'RustAppSpec');
+  assert.match(fs.readFileSync(path.join(moduleRoot, 'src/NativeRustApp.ts'), 'utf8'), /export interface Spec extends TurboModule \{\n  multiply\(a: number, b: number\): number;\n\}/);
+  assert.match(fs.readFileSync(path.join(moduleRoot, 'cpp/RustAppImpl.h'), 'utf8'), /#include "\.\.\/rust-include\/rust_api\.h"/);
+  assert.match(fs.readFileSync(path.join(moduleRoot, 'cpp/RustAppImpl.cpp'), 'utf8'), /rnrs_rust_app_native_module_multiply/);
+  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-include')), '../../include');
+  const androidCmake = fs.readFileSync(path.join(moduleRoot, 'android/CMakeLists.txt'), 'utf8');
+  assert.match(androidCmake, /\.\.\/rust-build-android\/\$\{ANDROID_ABI\}\/librust_app_native_module\.a/);
+  assert.match(androidCmake, /rust_core\n {2}log\n {2}dl\n {2}m/);
+  // CocoaPods silently drops `vendored_frameworks` reached through a symlink, so this is a plain
+  // subdirectory that `build ios` fills with a real copy.
+  assert.match(fs.readFileSync(path.join(moduleRoot, 'RustApp.podspec'), 'utf8'), /s\.vendored_frameworks = "rust-build-ios\/RustAppRust\.xcframework"/);
+  assert.equal(fs.existsSync(path.join(moduleRoot, 'codegen-ran')), true);
+  assert.match(fs.readFileSync(path.join(directory, '.gitignore'), 'utf8'), /rust\/target\/\nrust\/build\//);
+
   const repeatedInit = runCli(directory, 'init', '--app');
   assert.notEqual(repeatedInit.status, 0);
   assert.match(repeatedInit.stderr, /already exists; no files were changed/);
+});
+
+test('init --app leaves customized config files alone and says what to add', () => {
+  const directory = createReactNativeApp();
+  fs.writeFileSync(path.join(directory, 'react-native.config.js'), 'module.exports = { assets: [] };\n');
+  fs.writeFileSync(path.join(directory, 'metro.config.js'), 'module.exports = custom();\n');
+  const result = runCli(directory, 'init', '--app');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /react-native\.config\.js already exists[\s\S]*'rust-app-native-module': \{ root:/);
+  assert.match(result.stdout, /wrap the config exported by metro\.config\.js/);
+  assert.equal(fs.readFileSync(path.join(directory, 'react-native.config.js'), 'utf8'), 'module.exports = { assets: [] };\n');
+  assert.equal(fs.readFileSync(path.join(directory, 'metro.config.js'), 'utf8'), 'module.exports = custom();\n');
+});
+
+test('an app interface generates Rust templates, keeps written handlers, and rejects bad input untouched', () => {
+  const directory = createReactNativeApp();
+  assert.equal(runCli(directory, 'init', '--app').status, 0);
+  const interfacePath = path.join(directory, 'rust/index.ts');
+  const handlerPath = path.join(directory, 'rust/src/api/multiply.rs');
+  const nativeSpecPath = path.join(directory, 'rust/build/native/src/NativeRustApp.ts');
+  fs.writeFileSync(handlerPath, fs.readFileSync(handlerPath, 'utf8').replace('0.0', 'a * b'));
+  const write = (members) => fs.writeFileSync(interfacePath, `export interface Anything {\n${members}\n}\n\nexport * from './build/native/src';\n`);
+
+  write('  multiply(a: number, b: number): number;\n  /** Doc with object. */\n  tag(object: object, items: object[]): Promise<object>;');
+  const generated = runCli(directory, 'generate');
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/tag.rs'), 'utf8'), /object: serde_json::Value, items: serde_json::Value\) -> Result<serde_json::Value, String>/);
+  assert.match(fs.readFileSync(handlerPath, 'utf8'), /a \* b/);
+  const spec = fs.readFileSync(nativeSpecPath, 'utf8');
+  assert.match(spec, /\/\*\* Doc with object\. \*\/\n {2}tag\(object: CodegenTypes\.UnsafeObject, items: CodegenTypes\.UnsafeObject\[\]\): Promise<CodegenTypes\.UnsafeObject>;/);
+
+  write('  multiply(a: number, b: Date): number;');
+  assert.match(runCli(directory, 'generate').stderr, /Unsupported parameter type "Date" in multiply\(\)/);
+  fs.writeFileSync(interfacePath, 'export interface A { a(): void; }\nexport interface B { b(): void; }\n');
+  assert.match(runCli(directory, 'generate').stderr, /rust\/index\.ts must export exactly one interface; found 2/);
+  assert.equal(fs.readFileSync(nativeSpecPath, 'utf8'), spec);
+
+  write('  multiply(a: number): number;');
+  assert.match(runCli(directory, 'generate').stderr, /rust\/src\/api\/multiply\.rs does not match[\s\S]*pub fn multiply\(a: f64\) -> f64 \{/);
+});
+
+test('build recreates the whole git-ignored package after a fresh clone', () => {
+  const directory = createReactNativeApp();
+  assert.equal(runCli(directory, 'init', '--app').status, 0);
+  fs.rmSync(path.join(directory, 'rust/build'), { recursive: true });
+
+  // Without cargo on PATH the build itself fails, but the package must already be in place.
+  const result = runCliWithEnv(directory, { ...process.env, PATH: '' }, 'build', 'android');
+  assert.match(result.stderr, /Android build failed/);
+  const moduleRoot = path.join(directory, 'rust/build/native');
+  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-include')), '../../include');
+  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-build-android')), '../android');
+  assert.match(fs.readFileSync(path.join(moduleRoot, 'cpp/RustAppImpl.cpp'), 'utf8'), /RustAppImpl::multiply/);
+  assert.equal(fs.existsSync(path.join(moduleRoot, 'codegen-ran')), true);
+});
+
+test('apps created with the older .rust-native layout keep working', () => {
+  const directory = createReactNativeApp();
+  assert.equal(runCli(directory, 'init', '--app').status, 0);
+  const moduleRoot = path.join(directory, '.rust-native');
+  fs.renameSync(path.join(directory, 'rust/build/native'), moduleRoot);
+  fs.rmSync(path.join(directory, 'rust/index.ts'));
+  const manifestPath = path.join(moduleRoot, 'package.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, reactNativeRust: { rustDir: '../rust' } }));
+  const specPath = path.join(moduleRoot, 'src/NativeRustApp.ts');
+  fs.writeFileSync(specPath, fs.readFileSync(specPath, 'utf8').replace('number;\n}', 'number;\n  ping(): void;\n}'));
+  for (const link of ['rust-include', 'rust-build-android', 'codegen-ran']) fs.rmSync(path.join(moduleRoot, link), { force: true });
+
+  const generated = runCli(directory, 'generate');
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.equal(fs.existsSync(path.join(directory, 'rust/src/api/ping.rs')), true);
+  assert.equal(fs.existsSync(path.join(directory, 'rust/build/native')), false);
+  assert.match(runCliWithEnv(directory, { ...process.env, PATH: '' }, 'build', 'android').stderr, /Android build failed/);
+  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-include')), '../rust/include');
+  assert.equal(fs.readlinkSync(path.join(moduleRoot, 'rust-build-android')), '../rust/build/android');
+});
+
+test('init makes rust/index.ts the interface of a library and enables hot reload in its example app', () => {
+  const directory = createLibrary();
+  fs.mkdirSync(path.join(directory, 'example'));
+  const metroPath = path.join(directory, 'example/metro.config.js');
+  fs.writeFileSync(metroPath, "const { withMetroConfig } = require('react-native-monorepo-config');\n\nconst config = withMetroConfig({});\n\nmodule.exports = config;\n");
+  fs.writeFileSync(path.join(directory, 'eslint.config.mjs'), "export default [{ ignores: ['node_modules/', 'lib/'] }];\n");
+  const initialized = runCli(directory, 'init');
+  assert.match(fs.readFileSync(path.join(directory, 'eslint.config.mjs'), 'utf8'), /'lib\/', 'rust\/build\/', 'rust\/target\/'/);
+  assert.equal(initialized.status, 0, initialized.stderr);
+  assert.doesNotMatch(initialized.stdout, /ACTION NEEDED/);
+  assert.match(fs.readFileSync(metroPath, 'utf8'), /module\.exports = withRust\(config\);/);
+  const interfacePath = path.join(directory, 'rust/index.ts');
+  assert.match(fs.readFileSync(interfacePath, 'utf8'), /export interface RustDemoApi \{\n  multiply\(a: number, b: number\): number;\n\}/);
+  const { files, exports } = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
+  assert.equal(exports['./rust/build/web/pkg/*'], './rust/build/web/pkg/*');
+  assert.match(fs.readFileSync(path.join(directory, 'src/rust-generated.tsx'), 'utf8'), /from 'react-native-rust-demo\/rust\/build\/web\/pkg\/react_native_rust_demo\.js';/);
+  assert.ok(files.includes('!rust/target/'), 'Cargo output must not be published');
+
+  fs.writeFileSync(interfacePath, 'export interface Anything {\n  describe(value: object): object;\n}\n');
+  const generated = runCli(directory, 'generate');
+  assert.equal(generated.status, 0, generated.stderr);
+  const spec = fs.readFileSync(path.join(directory, 'src/NativeRustDemo.ts'), 'utf8');
+  assert.match(spec, /export interface Spec extends TurboModule \{\n  describe\(value: CodegenTypes\.UnsafeObject\): CodegenTypes\.UnsafeObject;/);
+  assert.match(spec, /getEnforcing<Spec>\('RustDemo'\)/);
+  assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/describe.rs'), 'utf8'), /pub fn describe/);
+  assert.equal(fs.existsSync(path.join(directory, 'rust/build/native')), false, 'a library is not treated as an app');
+
+  const customized = createLibrary();
+  assert.match(runCli(customized, 'init').stdout, /ACTION NEEDED: wrap the config/);
 });
 
 test('generate maps boolean and void methods and preserves Rust handler logic', () => {
@@ -260,7 +365,7 @@ test('generate maps boolean and void methods and preserves Rust handler logic', 
   const originalHandler = fs.readFileSync(multiplyPath, 'utf8');
   fs.writeFileSync(multiplyPath, originalHandler.replace('    0.0', '    a * b'));
 
-  const specPath = path.join(directory, 'src/NativeRustDemo.ts');
+  const specPath = path.join(directory, 'rust/index.ts');
   const spec = fs.readFileSync(specPath, 'utf8').replace(
     '  multiply(a: number, b: number): number;',
     '  multiply(a: number, b: number): number;\n  enabled(value: boolean): boolean;\n  clear(): void;',
@@ -294,6 +399,8 @@ test('generate preserves string, array, and UnsafeObject return types across bin
   assert.equal(runCli(directory, 'init').status, 0);
 
   const specPath = path.join(directory, 'src/NativeRustDemo.ts');
+  // Libraries created by 2.0.0 have no rust/index.ts; their Spec is edited directly.
+  fs.rmSync(path.join(directory, 'rust/index.ts'));
   const spec = fs.readFileSync(specPath, 'utf8')
     .replace(
       "import { TurboModuleRegistry, type TurboModule } from 'react-native';",
@@ -348,7 +455,7 @@ test('generate preserves string, array, and UnsafeObject return types across bin
 test('generate rejects unsupported TypeScript types without changing generated files', () => {
   const directory = createLibrary();
   assert.equal(runCli(directory, 'init').status, 0);
-  const specPath = path.join(directory, 'src/NativeRustDemo.ts');
+  const specPath = path.join(directory, 'rust/index.ts');
   const spec = fs.readFileSync(specPath, 'utf8').replace(
     '  multiply(a: number, b: number): number;',
     '  multiply(a: number, b: number): number;\n  format(value: { label: string }): string;',
@@ -388,7 +495,7 @@ test('web build compiles a wasm-pack package whose exports produce correct resul
   const initResult = runCli(directory, 'init');
   assert.equal(initResult.status, 0, initResult.stderr);
 
-  const specPath = path.join(directory, 'src/NativeRustDemo.ts');
+  const specPath = path.join(directory, 'rust/index.ts');
   const spec = fs.readFileSync(specPath, 'utf8').replace(
     '  multiply(a: number, b: number): number;',
     '  multiply(a: number, b: number): number;\n  inspect(value: number, callback: (label: string, score: number) => void): void;',
@@ -491,7 +598,7 @@ test('watch rebuilds on Rust changes, regenerates only on Spec changes, debounce
 
     // Spec change: should regenerate (a new handler stub appears) and then rebuild.
     output = '';
-    const specPath = path.join(directory, 'src/NativeRustDemo.ts');
+    const specPath = path.join(directory, 'rust/index.ts');
     fs.writeFileSync(specPath, fs.readFileSync(specPath, 'utf8').replace(
       '  multiply(a: number, b: number): number;',
       '  multiply(a: number, b: number): number;\n  add(a: number, b: number): number;',
@@ -505,6 +612,42 @@ test('watch rebuilds on Rust changes, regenerates only on Spec changes, debounce
     child.kill('SIGINT');
   }
   assert.equal(await exited, 0, 'the watcher should shut down cleanly (exit code 0) on SIGINT');
+});
+
+test('watch creates a Rust template when a method is added to an app interface, and retries after a handler is fixed', async () => {
+  const directory = createReactNativeApp();
+  assert.equal(runCli(directory, 'init', '--app').status, 0);
+  const markerPath = path.join(directory, 'cargo-calls.log');
+  const fakeBin = createFakeCargo(directory, markerPath);
+  const child = spawn(process.execPath, [cliPath, 'watch'], {
+    cwd: directory,
+    env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
+  });
+  let output = '';
+  child.stdout.on('data', (chunk) => { output += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));
+  const interfacePath = path.join(directory, 'rust/index.ts');
+  const edit = (from, to) => fs.writeFileSync(interfacePath, fs.readFileSync(interfacePath, 'utf8').replace(from, to));
+
+  try {
+    await waitForOutput(() => output, /\[Rust\] Watching rust\/ and rust\/index\.ts/);
+    edit('b: number): number;', 'b: number): number;\n  greet(name: string): string;');
+    await waitForOutput(() => output, /\[Rust\] Build completed/);
+    assert.match(fs.readFileSync(path.join(directory, 'rust/src/api/greet.rs'), 'utf8'), /pub fn greet\(name: String\) -> String/);
+    assert.match(fs.readFileSync(path.join(directory, 'rust/build/native/src/rust-generated.native.tsx'), 'utf8'), /export function greet/);
+
+    output = '';
+    edit('greet(name: string)', 'greet(name: string, times: number)');
+    await waitForOutput(() => output, /Code generation failed[\s\S]*pub fn greet\(name: String, times: f64\) -> String[\s\S]*Waiting/);
+    output = '';
+    fs.writeFileSync(path.join(directory, 'rust/src/api/greet.rs'), 'pub fn greet(name: String, times: f64) -> String {\n    name.repeat(times as usize)\n}\n');
+    await waitForOutput(() => output, /\[Rust\] Build completed/);
+    assert.match(fs.readFileSync(path.join(directory, 'rust/build/native/src/rust-generated.native.tsx'), 'utf8'), /greet\(name: string, times: number\)/);
+  } finally {
+    child.kill('SIGINT');
+  }
+  assert.equal(await exited, 0);
 });
 
 test('watch reports a failed build without crashing and recovers once the Rust code is fixed', async () => {
